@@ -13,7 +13,9 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'b621382f5a89'
-down_revision: Union[str, None] = '21972a576537'
+# 原 down_revision 为 21972a576537（add chat_sessions/chat_messages），该迁移属 app 服务、已移至
+# backend/app/alembic/versions/；这里改接到 auth 链上最近的保留祖先 a1c659ffdee0（create users）。
+down_revision: Union[str, None] = 'a1c659ffdee0'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

@@ -243,3 +243,21 @@ async def change_password(
     await db.commit()
     response.delete_cookie(key=REFRESH_COOKIE_NAME, path=REFRESH_COOKIE_PATH)
     return {"message": "密码已修改，请重新登录"}
+
+
+@router.post(
+    "/introspect",
+    response_model=schemas.UserOut,
+    summary="内省访问令牌（供 app 微服务调用）",
+)
+async def introspect(current_user: models.User = Depends(get_current_user)):
+    """服务间内省接口：app 服务用它换取当前用户身份。
+
+    调用方带上 `Authorization: Bearer <access_token>`，auth 侧复用 get_current_user
+    完成 JWT 校验、查库与 is_active 检查，通过后返回该用户的最新快照
+    （含 is_active / is_admin），供 app 服务做鉴权与权限判断。
+
+    app 服务不持有 JWT 密钥、也不直连 users 表，身份一律以此处的返回为准；
+    每次调用都真实查库，因此禁用 / 降权对 app 侧立即生效。
+    """
+    return current_user

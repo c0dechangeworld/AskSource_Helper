@@ -11,9 +11,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from auth.database import get_db
-from auth.deps import get_current_user
-from auth.models import User
+from ..database import get_db
+from ..identity import CurrentUser, get_current_user
 
 from . import service
 from .schemas import WorkspaceCreate, WorkspaceOut, WorkspaceUpdate
@@ -34,7 +33,7 @@ def _to_out(ws, count: int) -> WorkspaceOut:
     summary="查询我的工作区列表",
 )
 async def read_workspaces(
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[WorkspaceOut]:
     rows = await service.list_workspaces(db, current_user.id)
@@ -50,7 +49,7 @@ async def read_workspaces(
 )
 async def add_workspace(
     payload: WorkspaceCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> WorkspaceOut:
     try:
@@ -70,7 +69,7 @@ async def add_workspace(
 async def modify_workspace(
     workspace_id: int,
     payload: WorkspaceUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> WorkspaceOut:
     if payload.name is None and payload.description is None:
@@ -94,7 +93,7 @@ async def modify_workspace(
 )
 async def remove_workspace(
     workspace_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     try:

@@ -31,7 +31,7 @@ def upgrade() -> None:
     sa.Column('message_count', sa.Integer(), nullable=False),
     sa.Column('created_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
     sa.Column('updated_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
-    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
+    # 跨服务逻辑关联（chat_sessions.user_id -> auth.users.id），不建物理外键
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_chat_sessions_status'), 'chat_sessions', ['status'], unique=False)

@@ -1,6 +1,10 @@
-"""Alembic 迁移环境（异步）
+"""Alembic 迁移环境（异步）—— auth 服务的迁移目录
 
-连接串与 ORM 元数据都复用应用自身的配置：
+本目录只管理 auth 服务的表（users / refresh_tokens）；app 服务的表见 backend/app/alembic/。
+两个服务共用同一个物理库（asksource_helper），但各自维护独立的 metadata 与迁移链，
+互不 import、互不依赖。
+
+连接串与 ORM 元数据都复用 auth 自身的配置：
 - URL 来自 auth.config.get_settings().database_url（mysql+aiomysql://...）
 - target_metadata 来自 auth.database.Base，并导入 auth.models 以注册所有表
 迁移执行走 async engine（run_sync 包装同步逻辑）。
@@ -16,12 +20,7 @@ from alembic import context
 
 from auth.config import get_settings
 from auth.database import Base
-import auth.models  # noqa: F401  确保所有模型注册到 Base.metadata
-import app.agents.models  # noqa: F401  将 agents / agent_prompts 表纳入迁移管理
-import app.context.models  # noqa: F401  将上下文段三张表纳入迁移管理
-import app.settings.models  # noqa: F401  将 llm_providers 表纳入迁移管理
-import app.session.models  # noqa: F401  将 chat_sessions / chat_messages 表纳入迁移管理
-import app.workspace.models  # noqa: F401  将 workspaces 表纳入迁移管理
+import auth.models  # noqa: F401  确保 auth 的所有模型注册到 Base.metadata
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -58,6 +57,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={"paramstyle": "named"},
+        version_table="alembic_version_auth",
     )
 
     with context.begin_transaction():
@@ -65,7 +65,12 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    context.configure(
+        connection=connection,
+        target_metadata=target_metadata,
+        # 两套迁移链共用一个物理库，版本表必须分开，否则会互相覆盖 revision
+        version_table="alembic_version_auth",
+    )
 
     with context.begin_transaction():
         context.run_migrations()

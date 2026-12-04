@@ -13,7 +13,9 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '36ebd6a74d87'
-down_revision: Union[str, None] = 'b621382f5a89'
+# 原 down_revision 为 b621382f5a89（create refresh_tokens，属 auth 链、留在 backend/alembic/），
+# 已改接到 app 组内最近的保留祖先 21972a576537（add chat_sessions/chat_messages）。
+down_revision: Union[str, None] = '21972a576537'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -28,7 +30,7 @@ def upgrade() -> None:
     sa.Column('is_default', sa.Boolean(), nullable=False),
     sa.Column('created_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
     sa.Column('updated_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
-    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
+    # 跨服务逻辑关联（workspaces.user_id -> auth.users.id），不建物理外键
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_workspaces_user_id'), 'workspaces', ['user_id'], unique=False)

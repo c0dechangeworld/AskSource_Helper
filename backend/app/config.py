@@ -1,0 +1,50 @@
+"""app 服务配置
+
+从 backend/.env 读取（绝对路径定位，不受启动目录影响），未设置时使用便于本地开发的默认值。
+
+注意：app 服务不持有 JWT 密钥——令牌一律原样转发给 auth 服务的 /auth/introspect 做内省，
+校验逻辑只存在于 auth 侧。因此这里刻意没有任何 jwt_* 配置，也避免密钥在多个服务间复制。
+"""
+
+from functools import lru_cache
+from pathlib import Path
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# app 服务配置文件：始终相对本文件定位（backend/.env），不受启动目录影响
+_APP_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=str(_APP_ENV_FILE),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # app 服务自己的库连接串（SQLAlchemy 异步 + aiomysql）。
+    # 与 auth 服务指向同一个物理库 asksource_helper，但各自持有独立连接池：
+    # 拆库时只需改这一项，两个服务不必同步配置。
+    app_database_url: str = (
+        "mysql+aiomysql://root:root@127.0.0.1:3306/asksource_helper?charset=utf8mb4"
+    )
+
+    # 远程内省的目标地址（auth 服务的 /auth/introspect）
+    auth_service_url: str = "http://127.0.0.1:8001"
+
+    # 单次内省请求的超时（秒）：auth 不可用时请求应尽快失败，而不是拖住整个业务请求
+    introspect_timeout_seconds: float = 3.0
+
+    # 内省结果（用户信息）本地缓存 TTL（秒）。
+    # 权衡：调大能显著减少每请求一次 RPC，但禁号/降权的生效延迟最多也就这么长；
+    # 15 秒对管理操作来说几乎即时，同时把高频接口的鉴权 RPC 摊薄。
+    introspect_cache_ttl_seconds: int = 15
+
+    # 缓存条数上限：防止海量一次性令牌把内存撑爆（超出后按 LRU 淘汰）
+    introspect_cache_max_entries: int = 2048
+
+
+@lru_cache
+def get_app_settings() -> Settings:
+    """带缓存的配置单例"""
+    return Settings()

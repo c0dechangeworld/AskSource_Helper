@@ -12,7 +12,9 @@ import sqlalchemy as sa
 
 
 revision: str = 'e7b9c1a4d6f2'
-down_revision: Union[str, None] = 'c7d2e5a4b9f3'
+# 原 down_revision 为 c7d2e5a4b9f3（add users nickname/avatar，属 auth 链），已改接到 app 组内
+# 最近的保留祖先 b7c5d3e8f1a2（add_agent_memories）。
+down_revision: Union[str, None] = 'b7c5d3e8f1a2'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

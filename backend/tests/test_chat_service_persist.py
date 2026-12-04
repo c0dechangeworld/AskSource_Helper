@@ -15,7 +15,7 @@ import pytest
 from langchain_core.messages import HumanMessage
 
 import app.chat.service as chat_service
-import auth.database
+import app.database
 
 
 class _StubAgent:
@@ -78,7 +78,7 @@ def recorded(monkeypatch):
     async def fake_load_history(db, sid, **_kw):
         return [HumanMessage(content="历史")]
 
-    monkeypatch.setattr(auth.database, "AsyncSessionLocal", lambda: _SessionCtx())
+    monkeypatch.setattr(app.database, "AsyncSessionLocal", lambda: _SessionCtx())
     async def fake_resolve(_db, _agent_key):
         return None
 

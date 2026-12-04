@@ -7,9 +7,8 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from auth.database import get_db
-from auth.deps import get_current_admin, get_current_user
-from auth.models import User
+from ..database import get_db
+from ..identity import CurrentUser, get_current_admin, get_current_user
 
 from . import service as agent_service
 from .schemas import (
@@ -34,7 +33,7 @@ def _http_error(exc: Exception) -> HTTPException:
 @router.get("", response_model=list[AgentOut], summary="agent 列表（登录可读）")
 async def list_agents(
     include_inactive: bool = False,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[AgentOut]:
     return await agent_service.list_agents(db, active_only=not include_inactive)
@@ -43,7 +42,7 @@ async def list_agents(
 @router.get("/{agent_id}", response_model=AgentOut, summary="agent 定义（登录可读）")
 async def read_agent(
     agent_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> AgentOut:
     try:
@@ -60,7 +59,7 @@ async def read_agent(
 )
 async def create_agent(
     payload: AgentCreate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentOut:
     try:
@@ -77,7 +76,7 @@ async def create_agent(
 async def update_agent(
     agent_id: int,
     payload: AgentUpdate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentOut:
     try:
@@ -89,7 +88,7 @@ async def update_agent(
 @router.delete("/{agent_id}", status_code=status.HTTP_204_NO_CONTENT, summary="删除 agent（管理员）")
 async def delete_agent(
     agent_id: int,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     try:
@@ -106,7 +105,7 @@ async def delete_agent(
 )
 async def list_prompts(
     agent_id: int,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AgentPromptOut]:
     try:
@@ -124,7 +123,7 @@ async def list_prompts(
 async def create_prompt(
     agent_id: int,
     payload: AgentPromptCreate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentPromptOut:
     try:
@@ -141,7 +140,7 @@ async def create_prompt(
 async def activate_prompt(
     agent_id: int,
     version: int,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentOut:
     try:

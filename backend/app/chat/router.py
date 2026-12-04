@@ -16,8 +16,7 @@ from typing import Any
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
 
-from auth.deps import get_current_user
-from auth.schemas import UserOut
+from app.identity import CurrentUser, get_current_user
 
 from .schemas import ChatRequest
 from .service import astream_chat
@@ -97,7 +96,7 @@ async def _event_stream(payload: ChatRequest, user_id: int) -> AsyncIterator[str
 @router.post("/chat", summary="SSE 流式问答")
 async def chat(
     payload: ChatRequest,
-    current_user: UserOut = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
 ) -> StreamingResponse:
     """text/event-stream 逐字返回"""
     return StreamingResponse(

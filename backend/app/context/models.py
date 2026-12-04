@@ -12,7 +12,7 @@ from datetime import datetime
 from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from auth.database import Base
+from app.database import Base
 
 # 长期记忆模型已迁到 app.memory；这里保留导入兼容既有调用方
 from app.memory.models import AgentMemory  # noqa: F401
@@ -86,9 +86,8 @@ class UserContextDoc(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True
-    )
+    # user_id 指向 auth 服务的 users 表，跨服务不建物理外键，按逻辑关联使用
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
     key: Mapped[str] = mapped_column(String(64))
     title: Mapped[str] = mapped_column(String(128), default="")
     content: Mapped[str] = mapped_column(Text, default="")

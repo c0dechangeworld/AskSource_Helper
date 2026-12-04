@@ -64,7 +64,7 @@ async def astream_chat(
     提示词统一取 agent_prompts 的生效版本。
     thinking 只有在该模型支持深度思考时才生效（不支持时按快速发）。
     """
-    from auth.database import AsyncSessionLocal
+    from app.database import AsyncSessionLocal
 
     ctx: agent_service.AgentContext | None = None
     tool_names: list[str] | None = None

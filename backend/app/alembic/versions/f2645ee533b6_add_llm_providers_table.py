@@ -13,7 +13,9 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = 'f2645ee533b6'
-down_revision: Union[str, None] = 'a1c659ffdee0'
+# 本迁移原 down_revision 指向 auth 服务的 a1c659ffdee0（create users）；拆链后 app 组独立成链，
+# 这里作为 app 链的起点改为 None。
+down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -32,7 +34,7 @@ def upgrade() -> None:
     sa.Column('is_active', sa.Boolean(), nullable=False),
     sa.Column('created_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
     sa.Column('updated_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
-    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
+    # 跨服务逻辑关联（llm_providers.user_id -> auth.users.id），不建物理外键
     sa.PrimaryKeyConstraint('id')
     )
     op.create_index(op.f('ix_llm_providers_user_id'), 'llm_providers', ['user_id'], unique=False)

@@ -1,15 +1,15 @@
 """工作区 ORM 模型
 
-复用 auth 模块的 SQLAlchemy Base 与异步引擎（同一套数据库），
+使用 app 服务自己的 SQLAlchemy Base（与 auth 相互独立，两服务共库但各自维护 metadata），
 使 Alembic autogenerate 能把本表纳入版本管理，风格与 settings/models.py 一致。
 """
 
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, func
+from sqlalchemy import Boolean, DateTime, Integer, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
-from auth.database import Base
+from app.database import Base
 
 
 class Workspace(Base):
@@ -18,9 +18,8 @@ class Workspace(Base):
     __tablename__ = "workspaces"
 
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), index=True
-    )
+    # user_id 指向 auth 服务的 users 表，跨服务不建物理外键，按逻辑关联使用
+    user_id: Mapped[int] = mapped_column(Integer, index=True)
     name: Mapped[str] = mapped_column(String(128))
     description: Mapped[str] = mapped_column(String(512), default="")
     # 默认工作区（「个人空间」）：首个未分组会话自动归入，不可删除

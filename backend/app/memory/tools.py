@@ -9,7 +9,7 @@ from typing import Any, ClassVar, Literal
 from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
-from auth.database import AsyncSessionLocal
+from app.database import AsyncSessionLocal
 
 from app.graph.tools import ToolCategory, register_tool
 

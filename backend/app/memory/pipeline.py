@@ -9,7 +9,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
-from auth.database import AsyncSessionLocal
+from ..database import AsyncSessionLocal
 
 from .extractor import extract_memories
 from .service import create_memory, list_injectable_memories

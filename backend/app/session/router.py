@@ -18,13 +18,11 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from auth.database import get_db
-from auth.deps import get_current_user
-from auth.models import User
-
 from app.chat.chat_manager import ChatConfigError, ChatManager
 from app.context import usage as context_usage_service
 from app.context.history_compactor import compact_history as compact_history_service
+from app.database import get_db
+from app.identity import CurrentUser, get_current_user
 from app.workspace import service as workspace_service
 
 from . import mapper
@@ -60,7 +58,7 @@ async def _owned_session(db: AsyncSession, session_id: int, user_id: int):
 )
 async def create_session(
     payload: SessionCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionOut:
     # 归属校验：指定了工作区就必须是自己的，否则 404（不暴露是否存在）
@@ -93,7 +91,7 @@ async def list_sessions(
     ),
     keyword: str = Query(default="", max_length=64, description="按标题模糊搜索"),
     workspace_id: int | None = Query(default=None, ge=1, description="只看某工作区下的会话"),
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionPage:
     rows, total = await service.list_sessions(
@@ -120,7 +118,7 @@ async def list_sessions(
 )
 async def read_session(
     session_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionOut:
     session = await _owned_session(db, session_id, current_user.id)
@@ -135,7 +133,7 @@ async def read_session(
 async def modify_session(
     session_id: int,
     payload: SessionUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SessionOut:
     if payload.title is None and payload.status is None:
@@ -157,7 +155,7 @@ async def modify_session(
 )
 async def remove_session(
     session_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     if not await service.delete_session(db, session_id, current_user.id):
@@ -174,7 +172,7 @@ async def remove_session(
 async def add_message(
     session_id: int,
     payload: MessageCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> MessageOut:
     """写入一条消息；会话标题为空且 role=user 时自动取首行内容作标题。"""
@@ -201,7 +199,7 @@ async def read_messages(
     session_id: int,
     limit: int = Query(default=service.DEFAULT_HISTORY_LIMIT, ge=1, le=200),
     before_id: int | None = Query(default=None, ge=1, description="只取该 id 之前的消息，用于上滚翻页"),
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[MessageOut]:
     await _owned_session(db, session_id, current_user.id)
@@ -219,7 +217,7 @@ async def read_messages(
 async def context_usage(
     session_id: int,
     context_size: int = Query(default=200000, ge=1, description="当前模型的上下文窗口 tokens"),
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ContextUsageOut:
     """只算未摘要消息 + 摘要：与实际送进模型的上下文口径一致。"""
@@ -235,7 +233,7 @@ async def context_usage(
 async def compact_history(
     session_id: int,
     context_size: int = Query(default=200000, ge=1, description="当前模型的上下文窗口 tokens"),
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ContextUsageOut:
     """把更早轮次摘要化，返回压缩后的最新上下文用量。"""
@@ -269,7 +267,7 @@ async def compact_history(
 async def read_history(
     session_id: int,
     limit: int = Query(default=service.DEFAULT_HISTORY_LIMIT, ge=1, le=200),
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[HistoryMessage]:
     """按时间正序返回 role/content 精简视图；送进模型的上下文由 app.context.history 组装。"""

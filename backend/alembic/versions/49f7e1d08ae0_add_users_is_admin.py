@@ -13,7 +13,9 @@ import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
 revision: str = '49f7e1d08ae0'
-down_revision: Union[str, None] = '36ebd6a74d87'
+# 原 down_revision 为 36ebd6a74d87（add_workspaces…），该迁移属 app 服务、已移至
+# backend/app/alembic/versions/；这里改接到 auth 链上最近的保留祖先 b621382f5a89（refresh_tokens）。
+down_revision: Union[str, None] = 'b621382f5a89'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -23,11 +25,11 @@ def upgrade() -> None:
     # 否则 alembic check 会报 drift。MySQL 给已有行填隐式默认 0，下面的 UPDATE 负责把该提的提起来。
     op.add_column('users', sa.Column('is_admin', sa.Boolean(), nullable=False))
 
-    # 数据：两类人自动当管理员。
-    # 1) 已经在 llm_providers 里配过密钥的人 —— 配置现在全局生效，不能让属主改完迁移就失去维护权；
-    # 2) 最早注册的用户 —— 库里一行配置都没有时（全新部署）必须有人进得了「设置 - 模型」，
-    #    否则 /chat 无配置可用又没人能写，服务直接锁死。后续管理员靠手动改库 is_admin=1。
-    op.execute("UPDATE users SET is_admin = 1 WHERE id IN (SELECT user_id FROM llm_providers)")
+    # 数据：最早注册的用户自动当管理员 —— 库里一行配置都没有时（全新部署）必须有人进得了
+    # 「设置 - 模型」，否则 /chat 无配置可用又没人能写，服务直接锁死。后续管理员靠手动改库 is_admin=1。
+    #
+    # 注意：原实现里还有一条「已在 llm_providers 配过密钥的人也提为管理员」，该语句读的是 app 服务的
+    # 表（llm_providers），已拆到 app 迁移链：backend/app/alembic/versions/b0a1c2d3e4f5_grant_admin_to_llm_provider_owners.py
     op.execute(
         "UPDATE users SET is_admin = 1 "
         "WHERE id = (SELECT min_id FROM (SELECT MIN(id) AS min_id FROM users) AS t)"

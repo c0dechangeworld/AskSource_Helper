@@ -69,7 +69,7 @@ def upgrade() -> None:
         sa.Column('version_hash', sa.String(length=64), nullable=False, server_default=''),
         sa.Column('created_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
         sa.Column('updated_at', sa.DateTime(), server_default=sa.text('now()'), nullable=False),
-        sa.ForeignKeyConstraint(['user_id'], ['users.id'], ondelete='CASCADE'),
+        # 跨服务逻辑关联（user_context_docs.user_id -> auth.users.id），不建物理外键
         sa.PrimaryKeyConstraint('id'),
         sa.UniqueConstraint('user_id', 'key', name='uq_user_ctx_doc_user_key'),
     )

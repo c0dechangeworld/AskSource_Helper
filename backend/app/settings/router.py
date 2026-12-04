@@ -16,11 +16,9 @@ ChatManager 的模型池，否则新接入的模型要重启服务才进得了 /
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from auth.database import get_db
-from auth.deps import get_current_admin, get_current_user
-from auth.models import User
-
+from app.database import get_db
 from app.graph import get_tool_spec
+from app.identity import CurrentUser, get_current_admin, get_current_user
 
 from . import service as settings_service
 from .llm import MODEL_PROVIDERS, ProviderOption, resolve_base_url, test_provider_connection
@@ -66,7 +64,7 @@ async def list_model_providers() -> list[ProviderOption]:
     summary="当前支持的工具列表（登录即可读）",
 )
 async def list_current_tools(
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[ToolOut]:
     """返回真正挂进模型池的工具，而不是注册表里所有声明。
@@ -104,7 +102,7 @@ async def list_current_tools(
 )
 async def test_llm_provider(
     payload: ProviderTestRequest,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
 ) -> ProviderTestResult:
     """用提交的 base_url + api_key 探测一次（仅管理员，避免被当作开放代理）。"""
     result = await test_provider_connection(
@@ -122,7 +120,7 @@ async def test_llm_provider(
     summary="获取对话可选的模型列表（不含密钥）",
 )
 async def list_chat_models(
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[ChatModelOption]:
     """登录即可读，专给对话框的模型下拉用。
@@ -175,7 +173,7 @@ async def list_chat_models(
     summary="获取全局 LLM 配置（仅管理员）",
 )
 async def get_llm_providers(
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[ProviderOut]:
     """含 api_key 明文，所以只对管理员开放；普通用户走 /settings/models"""
@@ -190,7 +188,7 @@ async def get_llm_providers(
 )
 async def put_llm_providers(
     payload: LlmProvidersUpdate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[ProviderOut]:
     """整表替换并重建模型池；写库与去重/active 规则由 service 负责。"""

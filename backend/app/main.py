@@ -1,6 +1,11 @@
 """Backend 应用入口（FastAPI）
 
-auth 为独立顶层包（backend/auth），与 app 平级；从 backend/ 目录运行时可直接导入。
+app 与 auth 是两个独立的微服务：
+- auth 服务（backend/auth，默认 8001）负责注册/登录/令牌签发与内省
+- app 服务（本模块，默认 8000）负责业务功能，鉴权靠远程调用 auth 的 /auth/introspect
+
+两者共用同一个 MySQL 物理库，但各自持有独立的 engine、Base 与 Alembic 迁移链。
+本模块不再挂载 auth 路由：前端需分别访问两个服务，或由网关统一转发。
 """
 
 import logging
@@ -8,15 +13,14 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from auth import router as auth_router
-from auth.database import AsyncSessionLocal
-
 from .agents.router import router as agents_router
 from .chat import ChatManager
 from .chat.router import router as chat_router
 from .context.router import router as context_router
+from .database import AsyncSessionLocal
 from .session.router import router as session_router
 from .settings.router import router as settings_router
+from .texttosql.router import router as texttosql_router
 from .workspace.router import router as workspace_router
 
 logger = logging.getLogger(__name__)
@@ -39,10 +43,8 @@ async def lifespan(app: FastAPI):
     yield
 
 
+# 注意：认证路由不在此挂载。登录/注册/刷新/内省都在 auth 服务（auth.main:app）。
 app = FastAPI(title="AskSource Helper API", version="0.1.0", lifespan=lifespan)
-
-# 挂载认证路由（/auth/register、/auth/login、/auth/me）
-app.include_router(auth_router)
 
 # 挂载设置路由（/settings/model-providers）
 app.include_router(settings_router)
@@ -61,6 +63,9 @@ app.include_router(chat_router)
 
 # 挂载工作区路由（/workspaces，会话分组）
 app.include_router(workspace_router)
+
+# 挂载 texttosql 路由（/texttosql，目标库表结构文档与样例数据）
+app.include_router(texttosql_router)
 
 
 @app.get("/", tags=["health"])

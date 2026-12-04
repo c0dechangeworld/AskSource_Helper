@@ -9,9 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents import service as agent_service
 from app.chat.chat_manager import ChatConfigError
-from auth.database import get_db
-from auth.deps import get_current_admin, get_current_user
-from auth.models import User
+from app.database import get_db
+from app.identity import CurrentUser, get_current_admin, get_current_user
 
 from . import composer
 from . import service as context_service
@@ -62,7 +61,7 @@ async def _ensure_agent(db: AsyncSession, agent_id: int | None) -> None:
 )
 async def list_agent_bindings(
     agent_id: int,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AgentContextBindingOut]:
     try:
@@ -81,7 +80,7 @@ async def list_agent_bindings(
 async def create_agent_binding(
     agent_id: int,
     payload: AgentContextBindingCreate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentContextBindingOut:
     try:
@@ -103,7 +102,7 @@ async def create_agent_binding(
 async def update_agent_binding(
     binding_id: int,
     payload: AgentContextBindingUpdate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentContextBindingOut:
     try:
@@ -119,7 +118,7 @@ async def update_agent_binding(
 )
 async def delete_agent_binding(
     binding_id: int,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     try:
@@ -139,7 +138,7 @@ async def delete_agent_binding(
 async def list_agent_docs(
     agent_id: int | None = None,
     include_global: bool = True,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AgentContextDocOut]:
     try:
@@ -157,7 +156,7 @@ async def list_agent_docs(
 )
 async def create_agent_doc(
     payload: AgentContextDocCreate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentContextDocOut:
     try:
@@ -179,7 +178,7 @@ async def create_agent_doc(
 async def update_agent_doc(
     doc_id: int,
     payload: AgentContextDocUpdate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentContextDocOut:
     try:
@@ -195,7 +194,7 @@ async def update_agent_doc(
 )
 async def delete_agent_doc(
     doc_id: int,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     try:
@@ -213,7 +212,7 @@ async def delete_agent_doc(
     summary="我的上下文文档",
 )
 async def list_user_docs(
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[UserContextDocOut]:
     return await context_service.list_user_docs(db, current_user.id)
@@ -227,7 +226,7 @@ async def list_user_docs(
 )
 async def create_user_doc(
     payload: UserContextDocCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserContextDocOut:
     try:
@@ -244,7 +243,7 @@ async def create_user_doc(
 async def update_user_doc(
     doc_id: int,
     payload: UserContextDocUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserContextDocOut:
     try:
@@ -260,7 +259,7 @@ async def update_user_doc(
 )
 async def delete_user_doc(
     doc_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     try:
@@ -279,7 +278,7 @@ async def delete_user_doc(
 )
 async def generate_context(
     payload: ContextGenerateRequest,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> ContextGenerateResponse:
     try:
@@ -310,7 +309,7 @@ async def generate_context(
 )
 async def compose_system_prompt(
     payload: SystemPromptComposeRequest,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> SystemPromptComposeResponse:
     """按 Agent 预设保存的 binding 顺序拼提示词；取数与拼装由 composer 负责。"""
@@ -336,7 +335,7 @@ async def compose_system_prompt(
 async def list_memories(
     agent_id: int,
     user_id: int | None = Query(default=None, ge=0, description="不传=全部；0=agent 全局"),
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[AgentMemoryOut]:
     try:
@@ -355,7 +354,7 @@ async def list_memories(
 async def create_memory(
     agent_id: int,
     payload: AgentMemoryCreate,
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentMemoryOut:
     try:
@@ -375,7 +374,7 @@ async def update_memory(
     agent_id: int,
     payload: AgentMemoryUpdate,
     user_id: int | None = Query(default=None, ge=0, description="不传=不限制用户范围"),
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> AgentMemoryOut:
     try:
@@ -396,7 +395,7 @@ async def delete_memory(
     memory_id: int,
     agent_id: int,
     user_id: int | None = Query(default=None, ge=0, description="不传=不限制用户范围"),
-    current_user: User = Depends(get_current_admin),
+    current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     try:
