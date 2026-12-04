@@ -24,9 +24,10 @@ class FakeResponse:
 
 
 class FakeClient:
-    """记录最后一次请求，返回预设响应或抛出预设异常"""
+    """记录请求（sent 为最后一次，sent_all 为全部），返回预设响应或抛出预设异常"""
 
     sent: dict = {}
+    sent_all: list[dict] = []
     response = FakeResponse(payload={"results": []})
     error: Exception | None = None
 
@@ -42,7 +43,9 @@ class FakeClient:
     async def post(self, url, *, headers=None, **kwargs):
         # 真实调用是 post(url, json=..., headers=...)；从 kwargs 取 json，
         # 免得与模块顶部的 json 同名
-        type(self).sent = {"url": url, "body": kwargs.get("json"), "headers": headers}
+        sent = {"url": url, "body": kwargs.get("json"), "headers": headers}
+        type(self).sent = sent
+        type(self).sent_all.append(sent)
         if type(self).error is not None:
             raise type(self).error
         return type(self).response
@@ -53,6 +56,7 @@ def install_fake_httpx(monkeypatch, settings, *, response=None, error=None):
     from app.settings import search as settings_search
 
     FakeClient.sent = {}
+    FakeClient.sent_all = []
     FakeClient.response = response or FakeResponse(payload={"results": []})
     FakeClient.error = error
     monkeypatch.setattr(settings_search, "get_search_settings", lambda: settings)

@@ -121,7 +121,17 @@ def test_create_agent_memory_uses_payload_user_id():
     from app.context.schemas import AgentMemoryCreate
     from app.context.service import create_agent_memory
 
+    class FakeResult:
+        def all(self):
+            return []
+
     class FakeDb:
+        async def scalar(self, _stmt):
+            return None
+
+        async def scalars(self, _stmt):
+            return FakeResult()
+
         def add(self, _row):
             pass
 

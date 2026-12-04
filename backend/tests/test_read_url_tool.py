@@ -1,12 +1,14 @@
 """read_url 工具：地址过滤、正文截断、引用续号与降级（不发真请求）
 
-重点守两处：
+重点守三处：
 - 地址过滤（只留 http(s)、截到上限）——这是把模型输入交给外部抓取前的必要闸门；
+- 上游一次只抓一个地址，所以适配层要并发发多次请求，且单页失败不能拖垮整批；
 - 失败同样只返回文本，不抛异常（理由同 web_search）。
 """
 
 import asyncio
 
+import httpx
 import pytest
 
 from app.settings.search import (
@@ -14,7 +16,7 @@ from app.settings.search import (
     ExtractedPage,
     SearchError,
     SearchSettings,
-    tavily_extract,
+    deepseek_fetch,
 )
 from app.tools import read_url as read_url_module
 from app.tools.read_url import (
@@ -26,21 +28,21 @@ from app.tools.read_url import (
 )
 from tests._stubs import FakeClient, FakeResponse, install_fake_httpx
 
-KEYED = SearchSettings(tavily_api_key="tvly-test")
+KEYED = SearchSettings(deepseek_api_key="sk-test")
 
 
 def _one_page_response():
     """只关心请求体的用例也得给条像样响应，否则抽取层会当成全失败而抛错"""
-    return FakeResponse(payload={"results": [{"url": "https://a.example/x", "raw_content": "正文"}]})
+    return FakeResponse(payload={"title": "标题", "content": "# 正文"})
 
 
-# ---------------------------------------------------------------- 抽取层
+# ---------------------------------------------------------------- 抓取层
 
 
 def test_missing_key_fails_before_any_request(monkeypatch):
     install_fake_httpx(monkeypatch, SearchSettings())
     with pytest.raises(SearchError, match="未配置搜索密钥"):
-        asyncio.run(tavily_extract(["https://a"]))
+        asyncio.run(deepseek_fetch(["https://a"]))
     assert FakeClient.sent == {}
 
 
@@ -57,72 +59,63 @@ def test_only_http_urls_survive_and_count_is_capped(monkeypatch):
         "https://e.example/v",
         "https://f.example/u",
     ]
-    asyncio.run(tavily_extract(urls))
+    asyncio.run(deepseek_fetch(urls))
 
-    sent = FakeClient.sent
-    assert sent["url"] == "https://api.tavily.com/extract"
-    assert sent["body"]["urls"] == [
+    assert [item["url"] for item in FakeClient.sent_all] == [
+        "https://api.deepseek.com/v1/tools/fetch"
+    ] * MAX_EXTRACT_URLS
+    assert [item["body"]["url"] for item in FakeClient.sent_all] == [
         "https://a.example/x",
         "https://b.example/y",
         "http://c.example/z",
         "https://d.example/w",
         "https://e.example/v",
     ]
-    assert len(sent["body"]["urls"]) == MAX_EXTRACT_URLS
-    assert sent["body"]["format"] == "markdown"
-    assert sent["body"]["include_published_date"] is True
-    assert "query" not in sent["body"]
-
-
-def test_query_switches_to_relevant_chunks(monkeypatch):
-    """带 query 时让上游只回相关片段，正文量能省一个量级"""
-    install_fake_httpx(monkeypatch, KEYED, response=_one_page_response())
-    asyncio.run(tavily_extract(["https://a"], query="  股价多少  "))
-    assert FakeClient.sent["body"]["query"] == "股价多少"
-    assert FakeClient.sent["body"]["chunks_per_source"] == 3
+    assert FakeClient.sent["headers"]["Authorization"] == "Bearer sk-test"
 
 
 def test_no_usable_url_is_rejected(monkeypatch):
     install_fake_httpx(monkeypatch, KEYED)
     with pytest.raises(SearchError, match="没有可读取的 http"):
-        asyncio.run(tavily_extract(["", "   ", "ftp://x"]))
+        asyncio.run(deepseek_fetch(["", "   ", "ftp://x"]))
     assert FakeClient.sent == {}
 
 
 def test_pages_and_failures_are_separated(monkeypatch):
-    install_fake_httpx(
-        monkeypatch,
-        KEYED,
-        response=FakeResponse(
-            payload={
-                "results": [
-                    {"url": "https://a", "raw_content": "# 标题\n\n正文"},
-                    {"url": "https://b"},
-                    "不是对象",
-                ],
-                "failed_results": [{"url": "https://c", "error": "blocked"}, "不是对象"],
-            }
-        ),
-    )
-    pages, failed = asyncio.run(tavily_extract(["https://a", "https://b"]))
+    """两页都成功时逐页收成 ExtractedPage，标题取上游给的 title"""
+    install_fake_httpx(monkeypatch, KEYED, response=FakeResponse(payload={"title": "T", "content": "# 标题\n\n正文"}))
+    pages, failed = asyncio.run(deepseek_fetch(["https://a", "https://b"]))
     assert [p.url for p in pages] == ["https://a", "https://b"]
-    assert pages[1].raw_content == ""
-    assert failed == ["https://c"]
+    assert [p.title for p in pages] == ["T", "T"]
+    assert pages[0].raw_content == "# 标题\n\n正文"
+    assert failed == []
+
+
+def test_empty_content_counts_as_failure(monkeypatch):
+    """上游 200 但正文为空（登录页、纯前端渲染）也只算这一页没读到"""
+    install_fake_httpx(monkeypatch, KEYED, response=FakeResponse(payload={"title": "T", "content": "   "}))
+    with pytest.raises(SearchError, match="都没能读出正文"):
+        asyncio.run(deepseek_fetch(["https://a"]))
 
 
 def test_total_failure_without_detail_raises(monkeypatch):
-    """上游既没给 results 也没给 failed_results：说清楚，别让工具返回空文本"""
-    install_fake_httpx(monkeypatch, KEYED, response=FakeResponse(payload={"results": []}))
-    with pytest.raises(SearchError, match="都没能读出正文"):
-        asyncio.run(tavily_extract(["https://a"]))
+    """一页都没成功时抛错，且把原因带上（别让工具返回空文本）"""
+    install_fake_httpx(monkeypatch, KEYED, response=FakeResponse(status_code=404, text="nope"))
+    with pytest.raises(SearchError, match="都没能读出正文（HTTP 404）"):
+        asyncio.run(deepseek_fetch(["https://a"]))
 
 
-def test_extract_timeout_has_its_own_message(monkeypatch):
-    import httpx
+def test_auth_failure_is_not_swallowed_as_page_failure(monkeypatch):
+    """401 是整批都不成立，必须冒泡成 SearchError，而不是「这一页读不出来」"""
+    install_fake_httpx(monkeypatch, KEYED, response=FakeResponse(status_code=401, payload={"error": {"message": "bad key"}}))
+    with pytest.raises(SearchError, match="密钥无效"):
+        asyncio.run(deepseek_fetch(["https://a", "https://b"]))
 
+
+def test_fetch_timeout_has_its_own_message(monkeypatch):
     install_fake_httpx(monkeypatch, KEYED, error=httpx.TimeoutException("t"))
-    with pytest.raises(SearchError, match="读取网页超时"):
-        asyncio.run(tavily_extract(["https://a"]))
+    with pytest.raises(SearchError, match="都没能读出正文（连接超时）"):
+        asyncio.run(deepseek_fetch(["https://a"]))
 
 
 # ---------------------------------------------------------------- 工具层
@@ -156,6 +149,15 @@ def test_format_pages_truncates_and_numbers():
     assert citations[1].title == "b.example"
 
 
+def test_upstream_title_wins_over_url_slug():
+    """上游给了页面标题就用它，别再拿路径 slug 拼一个"""
+    text, citations = format_pages(
+        [ExtractedPage(url="https://a.example/x-1", title="真正的标题", raw_content="正文")], []
+    )
+    assert "[1] 真正的标题" in text
+    assert citations[0].title == "真正的标题"
+
+
 def test_clean_collapses_blank_lines_and_flattens_snippet():
     """markdown 导出动辄三五个连续换行，白白占掉截断额度"""
     assert _clean("首段\n\n\n\n\n尾段\n  \n") == "首段\n\n尾段"
@@ -171,7 +173,7 @@ def test_tool_degrades_instead_of_raising(monkeypatch):
     async def boom(urls, **kwargs):
         raise SearchError("读取网页超时（15s）")
 
-    monkeypatch.setattr(read_url_module, "tavily_extract", boom)
+    monkeypatch.setattr(read_url_module, "deepseek_fetch", boom)
     text, artifact = asyncio.run(ReadUrlTool()._arun(["https://a"]))
     assert "读取网页失败：读取网页超时" in text and "web_search" in text
     assert artifact == {"citations": [], "tools": "read_url"}
@@ -179,7 +181,7 @@ def test_tool_degrades_instead_of_raising(monkeypatch):
     async def empty(urls, **kwargs):
         return [], ["https://a"]
 
-    monkeypatch.setattr(read_url_module, "tavily_extract", empty)
+    monkeypatch.setattr(read_url_module, "deepseek_fetch", empty)
     text, artifact = asyncio.run(ReadUrlTool()._arun(["https://a"]))
     assert "都没有正文" in text and artifact["citations"] == []
 
@@ -187,10 +189,10 @@ def test_tool_degrades_instead_of_raising(monkeypatch):
 def test_tool_reads_pages_and_shares_numbering_namespace(monkeypatch):
     """编号从本轮已用掉的最大值后续上，与 web_search 同一套号"""
 
-    async def hit(urls, *, query=""):
+    async def hit(urls, **kwargs):
         return [ExtractedPage(url=url, raw_content="正文 " * 10) for url in urls], []
 
-    monkeypatch.setattr(read_url_module, "tavily_extract", hit)
+    monkeypatch.setattr(read_url_module, "deepseek_fetch", hit)
     tool = ReadUrlTool()
 
     text, artifact = asyncio.run(tool._arun(["https://x.example/page-one"]))
@@ -214,7 +216,8 @@ def test_registered_and_injected_state_hidden_from_model():
 
     assert "read_url" in [s.name for s in list_tool_specs()]
     tool = ReadUrlTool()
-    assert set(tool.args) == {"urls", "query"}, "InjectedState 字段漏进了模型可见入参"
+    # 上游抓取端点没有「只取相关片段」的能力，query 不该出现在模型可见入参里
+    assert set(tool.args) == {"urls"}, "InjectedState 字段漏进了模型可见入参"
     assert tool.response_format == "content_and_artifact"
     assert "read_url" in {s.name for s in list_tool_specs(["search"])}
 

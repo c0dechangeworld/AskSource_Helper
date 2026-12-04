@@ -315,7 +315,7 @@ def test_search_tools_declare_their_key_and_category():
         spec = get_tool_spec(name)
         assert spec is not None, f"{name} 未注册（app/tools/__init__.py 漏了 import？）"
         assert spec.category == "search"
-        assert spec.requires_env == ("TAVILY_API_KEY",)
+        assert spec.requires_env == ("DEEPSEEK_API_KEY",)
         assert spec.enabled_by_default is True and spec.dangerous is False
         assert spec.example and spec.icon
 

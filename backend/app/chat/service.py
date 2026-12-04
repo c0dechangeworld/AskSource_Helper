@@ -33,6 +33,8 @@ from typing import Any
 
 from app.agents import service as agent_service
 from app.context.history import load_history
+from app.memory import set_memory_context
+from app.memory.pipeline import BufferedTurn, pipeline as memory_pipeline
 from app.session import service as session_service
 from app.workspace import service as workspace_service
 
@@ -67,6 +69,7 @@ async def astream_chat(
     ctx: agent_service.AgentContext | None = None
     tool_names: list[str] | None = None
     agent_prompt: str | None = None
+    set_memory_context(user_id=user_id)
 
     # 阶段一：解析 agent 配置、挑模型、准备会话与历史
     async with AsyncSessionLocal() as db:
@@ -93,6 +96,7 @@ async def astream_chat(
 
             agent = pool.pick(platform=platform, model=model)
             use_thinking = agent.effective_thinking(thinking)
+            set_memory_context(agent_id=ctx.agent_id if ctx is not None else None)
         except ChatConfigError as exc:
             yield {"type": "error", "message": str(exc)}
             return
@@ -129,6 +133,7 @@ async def astream_chat(
                 workspace_id=wid,
             )
             sid = created.id
+        set_memory_context(session_id=sid)
 
         user_message = await session_service.append_message(
             db,
@@ -141,6 +146,7 @@ async def astream_chat(
         )
         # append_message 已为这条 user 消息创建 chat_turn 行；assistant / 工具行回指同一个 turn_id。
         turn_id = getattr(user_message, "turn_id", None) if user_message is not None else None
+        set_memory_context(turn_id=turn_id)
         history = await load_history(db, sid)
 
     meta_extras: dict[str, Any] = {}
@@ -219,6 +225,19 @@ async def astream_chat(
                     usage_events=usage_events,
                     platform=agent.platform,
                     model=agent.model_name,
+                )
+            # 后台抽取不阻塞响应；失败由 pipeline 自己吞掉
+            with contextlib.suppress(Exception):
+                await memory_pipeline.enqueue_turn(
+                    BufferedTurn(
+                        agent_id=ctx.agent_id if ctx is not None else None,
+                        user_id=user_id,
+                        session_id=sid,
+                        turn_id=turn_id,
+                        text=f"用户：{message}\n助手：{answer}",
+                        tokens=(len(message) + len(answer)) // 4,
+                        model=agent.chat_model,
+                    )
                 )
         return answer
 

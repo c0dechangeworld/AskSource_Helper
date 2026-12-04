@@ -263,15 +263,21 @@ async def list_agent_memories(
 async def create_agent_memory(
     db: AsyncSession, agent_id: int, payload: AgentMemoryCreate
 ) -> AgentMemory:
-    row = AgentMemory(
-        agent_id=agent_id,
-        user_id=payload.user_id,
-        content=payload.content,
+    # 管理端创建走同一套去重/字段填充逻辑，source=manual
+    from app.memory.schemas import MemoryCreate
+    from app.memory.service import create_memory as create_memory_record
+
+    return await create_memory_record(
+        db,
+        agent_id,
+        payload.user_id,
+        MemoryCreate(
+            content=payload.content,
+            type="fact",
+            importance=0.8,
+            source="manual",
+        ),
     )
-    db.add(row)
-    await db.commit()
-    await db.refresh(row)
-    return row
 
 
 async def update_agent_memory(

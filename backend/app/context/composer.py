@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents import service as agent_service
 from app.chat.chat_manager import ChatManager
 from app.graph import list_tool_specs
+from app.memory import service as memory_service
 from app.prompt import build_system_prompt, strip_legacy_default_prompt
 
 from . import service as context_service
@@ -57,7 +58,9 @@ async def compose_system_prompt(
         agent = await agent_service.get_agent(db, agent_id)
         all_tools = [spec.name for spec in list_tool_specs()]
         effective_tools = agent.tool_names if agent.tool_names is not None else all_tools
-        memories = await context_service.list_agent_memories(db, agent.id, user_id=user_id)
+        memories = await memory_service.list_injectable_memories(
+            db, agent.id, user_id, limit=20
+        )
         for binding in await context_service.list_bindings(db, agent.id):
             if not binding.enabled:
                 continue

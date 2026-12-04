@@ -14,6 +14,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from auth.database import Base
 
+# 长期记忆模型已迁到 app.memory；这里保留导入兼容既有调用方
+from app.memory.models import AgentMemory  # noqa: F401
+
 
 class AgentContextBinding(Base):
     """agent 的上下文注入策略；只声明引用，不保存实际内容"""
@@ -97,28 +100,3 @@ class UserContextDoc(Base):
 
     def __repr__(self) -> str:  # pragma: no cover - 调试辅助
         return f"<UserContextDoc user={self.user_id} key={self.key!r}>"
-
-
-class AgentMemory(Base):
-    """agent 的长期记忆；按条管理，每条是一段可独立启用/停用事实。
-
-    user_id=0 表示 agent 全局记忆；非 0 时只属于该用户。
-    """
-
-    __tablename__ = "agent_memories"
-
-    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
-    agent_id: Mapped[int] = mapped_column(
-        ForeignKey("agents.id", ondelete="CASCADE"), index=True
-    )
-    # 不建 FK：0 是全局哨兵值，不是真实用户
-    user_id: Mapped[int] = mapped_column(Integer, default=0, index=True)
-    content: Mapped[str] = mapped_column(Text)
-    enabled: Mapped[bool] = mapped_column(default=True, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime, server_default=func.now(), onupdate=func.now()
-    )
-
-    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
-        return f"<AgentMemory agent={self.agent_id} id={self.id}>"

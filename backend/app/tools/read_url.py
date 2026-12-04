@@ -3,8 +3,8 @@
 与 web_search 共用一份引用编号空间（都从本轮已用掉的最大编号后续号），所以模型说的
 [3] 只有一个指向，无论它来自搜索结果还是被打开过的页面。
 
-正文走 Tavily /extract 而不是本机 httpx：见 app/settings/search.py 里 tavily_extract
-的说明（省 HTML 解析 + 不当 SSRF 跳板）。
+正文走 DeepSeek /tools/fetch 而不是本机 httpx：见 app/settings/search.py 里 deepseek_fetch
+的说明（省 HTML 解析 + 不当 SSRF 跳板）。该端点一次只收一个地址，多地址由适配层并发。
 """
 
 import re
@@ -21,8 +21,8 @@ from app.settings.search import (
     MAX_EXTRACT_URLS,
     ExtractedPage,
     SearchError,
+    deepseek_fetch,
     search_enabled,
-    tavily_extract,
 )
 
 from .citations import Citation, build_artifact, citation_start
@@ -35,14 +35,14 @@ SNIPPET_LIMIT = 160
 
 
 class ReadUrlArgs(BaseModel):
-    """urls 用列表而不是单个地址：模型经常一次想读两三页，逐个调用要多轮开销"""
+    """urls 用列表而不是单个地址：模型经常一次想读两三页，逐个调用要多轮开销
+
+    没有 query 参数：上游抓取端点只收地址、回整页正文，给了也不会被用到，
+    留在入参里只会让模型以为能「只取相关片段」。
+    """
 
     urls: list[str] = Field(
         description=f"要读取的网页地址，1~{MAX_EXTRACT_URLS} 个，取自 web_search 结果里的链接"
-    )
-    query: str = Field(
-        default="",
-        description="可选：只关心某个具体问题时填它，上游只回相关片段而不是整页正文",
     )
     state: Annotated[dict, InjectedState] = Field(default_factory=dict)
     # 并行调用时按 tool_call 顺序预留引用号段
@@ -55,7 +55,7 @@ def _clean(text: str) -> str:
 
 
 def _title_from_url(url: str) -> str:
-    """/extract 不返回标题，只能从地址凑一个能看的：优先路径末段，退化到域名"""
+    """上游没给标题时从地址凑一个能看的：优先路径末段，退化到域名"""
     parsed = urlparse(url)
     tail = unquote(parsed.path.rstrip("/")).split("/")[-1].strip()
     tail = re.sub(r"\.(html?|php|aspx?|shtml)$", "", tail, flags=re.I)
@@ -73,7 +73,8 @@ def format_pages(
     lines = [f"已读取 {len(pages)} 个页面正文（编号 [n] 可在回答中直接引用）："]
     for offset, page in enumerate(pages):
         index = start + offset
-        title = _title_from_url(page.url)
+        # 优先用上游给的页面标题，它比路径 slug 可读得多
+        title = " ".join((page.title or "").split())[:80] or _title_from_url(page.url)
         body = _clean(page.raw_content)
         clipped = body[:PAGE_CHAR_LIMIT]
         suffix = f" · 发布于 {page.published_date[:10]}" if page.published_date else ""
@@ -99,8 +100,8 @@ def format_pages(
     category=ToolCategory.SEARCH,
     icon="file-text",
     label="网页正文读取",
-    requires_env=["TAVILY_API_KEY"],
-    example='read_url(urls=["https://example.com/post"], query="上市日期")',
+    requires_env=["DEEPSEEK_API_KEY"],
+    example='read_url(urls=["https://example.com/post"])',
 )
 class ReadUrlTool(BaseTool):
     """配套 web_search 用：摘要给不了细节时打开原文"""
@@ -123,12 +124,11 @@ class ReadUrlTool(BaseTool):
     async def _arun(  # type: ignore[override]
         self,
         urls: list[str],
-        query: str = "",
         state: dict | None = None,
         tool_call_id: str = "",
     ) -> tuple[str, dict[str, Any]]:
         try:
-            pages, failed = await tavily_extract(urls or [], query=query or "")
+            pages, failed = await deepseek_fetch(urls or [])
         except SearchError as exc:
             # 同 web_search：往外抛会让整轮回答直接作废，只能降级成一段说明文本
             return (
@@ -144,12 +144,11 @@ class ReadUrlTool(BaseTool):
 
         start = citation_start(state or {}, tool_call_id)
         text, citations = format_pages(pages, failed, start=start)
-        return text, build_artifact(citations, query=(query or "").strip(), tool=self.name)
+        return text, build_artifact(citations, tool=self.name)
 
     def _run(  # type: ignore[override]
         self,
         urls: list[str],
-        query: str = "",
         state: dict | None = None,
         tool_call_id: str = "",
     ) -> tuple[str, dict[str, Any]]:

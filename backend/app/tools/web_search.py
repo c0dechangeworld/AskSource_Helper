@@ -1,4 +1,4 @@
-"""联网搜索工具：把 Tavily 命中结果压成给模型看的文本，并附一份结构化引用
+"""联网搜索工具：把 DeepSeek 搜索结果压成给模型看的文本，并附一份结构化引用
 
 分工：
 - app/settings/search.py —— 配置与传输（项目规范要求外部 API 适配集中在 settings）
@@ -17,13 +17,15 @@ from langgraph.prebuilt.tool_node import InjectedState
 from pydantic import BaseModel, Field
 
 from app.graph.tools import ToolCategory, register_tool
-from app.settings.search import SearchError, SearchResult, search_enabled, tavily_search
+from app.settings.search import SearchError, SearchResult, deepseek_search, search_enabled
 
 from .citations import MAX_SEARCH_RESULTS, Citation, build_artifact, citation_start
 
-# 单条摘要的截断长度。搜索引擎一条结果动辄上千字，全塞进 ReAct 上下文既淹没模型，
-# 又会让这一轮之后的每次模型调用都变贵（工具结果会留在消息里反复送上去）。
-SNIPPET_LIMIT = 300
+# 单条长摘要送给模型的截断长度。上游 summary 通常 600~800 字，是给模型读的主料；
+# 再长就别要了 —— 工具结果会留在消息里，之后每一轮模型调用都要重新送上去。
+SUMMARY_LIMIT = 800
+# 引用卡片上一行的短摘要长度。上游 snippet 只有 100~200 字，缺了才从长摘要截。
+SNIPPET_LIMIT = 160
 MAX_RESULTS_LIMIT = MAX_SEARCH_RESULTS
 
 
@@ -46,6 +48,12 @@ class WebSearchArgs(BaseModel):
     tool_call_id: Annotated[str, InjectedToolCallId] = Field(default="")
 
 
+def _card_snippet(item: SearchResult) -> str:
+    """卡片摘要：优先上游给好的 snippet，没有才从长摘要里压一段"""
+    raw = item.snippet or item.content
+    return " ".join(raw.split())[:SNIPPET_LIMIT]
+
+
 def format_results(
     query: str, results: Sequence[SearchResult], start: int = 1
 ) -> tuple[str, list[Citation]]:
@@ -56,16 +64,16 @@ def format_results(
         index = start + offset
         title = " ".join((item.title or "（无标题）").split())
         # 压缩空白：摘要里夹着换行会把「一条结果」撑成好几行，模型难以对齐编号
-        snippet = " ".join(item.content.split())[:SNIPPET_LIMIT]
+        summary = " ".join(item.content.split())[:SUMMARY_LIMIT]
         date = item.published_date[:10]
         suffix = f" · 发布于 {date}" if date else ""
-        lines.append(f"[{index}] {title}{suffix}\n    {item.url}\n    {snippet}")
+        lines.append(f"[{index}] {title}{suffix}\n    {item.url}\n    {summary}")
         citations.append(
             Citation(
                 index=index,
                 title=title,
                 url=item.url,
-                snippet=snippet,
+                snippet=_card_snippet(item),
                 published_date=date,
                 kind="search",
             )
@@ -79,7 +87,7 @@ def format_results(
     icon="globe",
     label="联网搜索",
     max_calls=3,
-    requires_env=["TAVILY_API_KEY"],
+    requires_env=["DEEPSEEK_API_KEY"],
     example='web_search(query="2026 年诺贝尔物理学奖", max_results=3)',
 )
 class WebSearchTool(BaseTool):
@@ -117,7 +125,7 @@ class WebSearchTool(BaseTool):
         limit = max(1, min(limit, MAX_RESULTS_LIMIT))
 
         try:
-            results = await tavily_search(query, max_results=limit)
+            results = await deepseek_search(query, max_results=limit)
         except SearchError as exc:
             # 这里绝不能往外抛：langchain 默认 handle_tool_error=False，异常会顺着
             # 图抛到 ModelAgent.stream()，被 service 转成 error 事件 —— 整轮回答直接作废。

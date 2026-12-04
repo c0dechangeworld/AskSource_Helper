@@ -91,13 +91,27 @@ def main() -> None:
 
     free_port_if_ours(args.port, args.app)
 
+    import asyncio
+
     import uvicorn
 
     print(
         f"[runner] starting {args.app} at http://{args.host}:{args.port} (reload=False)",
         flush=True,
     )
-    uvicorn.run(args.app, host=args.host, port=args.port, reload=False)
+    # 不能直接调 uvicorn.run()/Server.run()：它们内部走 asyncio.run(..., loop_factory=...)，
+    # 而 pydevd 启动时把 asyncio.run 替换成只收 coro 的实现，会抛
+    # TypeError: run() got an unexpected keyword argument 'loop_factory'。
+    # 这里自己建事件循环，绕开被补丁的 asyncio.run。
+    config = uvicorn.Config(args.app, host=args.host, port=args.port, reload=False)
+    server = uvicorn.Server(config)
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(server.serve())
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 if __name__ == "__main__":
