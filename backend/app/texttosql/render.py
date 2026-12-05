@@ -7,102 +7,99 @@
 
 from __future__ import annotations
 
+import json
+
 from .schemas import DatabaseProfile, TableProfile
 
 
+def _column_line(column) -> str:
+    """一行描述一个字段：`name` (类型, 非空[PRI])：中文注释 + 枚举/默认值"""
+    flags: list[str] = []
+    if not column.nullable:
+        flags.append("非空")
+    key = (column.key or "").strip()
+    if key:
+        flags.append(key)
+
+    meta = column.data_type
+    if flags:
+        meta = "%s, %s" % (meta, "[" + "/".join(flags) + "]")
+
+    detail: list[str] = []
+    if column.comment:
+        detail.append(column.comment.rstrip("。"))
+    if column.enum_hint:
+        detail.append("取值 " + column.enum_hint)
+    elif column.enum_values:
+        detail.append(
+            "取值 "
+            + " / ".join("%s(%d)" % (k, v) for k, v in list(column.enum_values.items())[:8])
+        )
+    if column.default is not None and column.default != "":
+        detail.append("默认 %s" % column.default)
+
+    text = "：".join(["`%s` (%s)" % (column.name, meta)] + detail)
+    return "- " + text
+
+
 def render_table(profile: TableProfile, *, heading_level: int = 2) -> str:
-    """渲染单表小节。"""
+    """渲染单表文档：标题 / 核心字段清单 / 关联线索 / 抽样数据。
+
+    格式刻意保持紧凑——一张表 = 一小节，字段一行一个，样例用 JSON 块，
+    这样既能直接灌向量库切 chunk，人工阅读也不必横向扫多列表格。
+    """
     h = "#" * heading_level
     lines: list[str] = []
-    lines.append("%s %s" % (h, profile.summary))
+
+    title = profile.table
+    if profile.comment:
+        title = "%s —— %s" % (profile.table, profile.comment)
+    lines.append("%s 表名：%s" % (h, title))
     lines.append("")
 
-    lines.append("- 表名：`%s`" % profile.table)
-    lines.append("- 中文注释：%s" % (profile.comment or "（无）"))
-    lines.append("- 数据量：%s 行" % format(profile.row_count, ","))
-    if profile.primary_key:
-        lines.append("- 主键：%s" % "、".join("`%s`" % k for k in profile.primary_key))
-    if profile.time_range:
-        lines.append("- 主要时间范围：%s" % profile.time_range)
+    lines.append("%s# 核心字段清单" % h)
     lines.append("")
-
-    lines.append("%s# 字段清单" % h)
-    lines.append("")
-    lines.append("| 字段 | 类型 | 中文含义 | 说明 |")
-    lines.append("| --- | --- | --- | --- |")
-    for column in profile.columns:
-        marks: list[str] = []
-        if column.is_primary:
-            marks.append("主键")
-        if column.is_foreign:
-            marks.append("关联字段")
-        if not column.nullable:
-            marks.append("非空")
-        if column.default is not None:
-            marks.append("默认 %s" % column.default)
-        if column.enum_hint:
-            marks.append("枚举 " + column.enum_hint)
-        elif column.enum_values:
-            marks.append(
-                "取值 "
-                + "、".join(
-                    "%s(%d)" % (k, v) for k, v in list(column.enum_values.items())[:8]
-                )
-            )
-        if column.sample_values:
-            marks.append("样例 " + " / ".join(column.sample_values[:3]))
-        lines.append(
-            "| `%s` | %s | %s | %s |"
-            % (
-                column.name,
-                column.data_type,
-                column.comment or "（无注释）",
-                "；".join(marks) if marks else "",
-            )
-        )
+    if profile.columns:
+        for column in profile.columns:
+            lines.append(_column_line(column))
+    else:
+        lines.append("- （未识别到字段）")
     lines.append("")
 
     lines.append("%s# 关联线索" % h)
     lines.append("")
     if profile.relations:
-        lines.append("| 本表字段 | 关联表.字段 | 类型 | 置信度 | 依据 |")
-        lines.append("| --- | --- | --- | --- | --- |")
         for relation in profile.relations:
-            kind = "外键" if relation.kind == "foreign_key" else "推断"
-            lines.append(
-                "| `%s` | `%s.%s` | %s | %.2f | %s |"
-                % (
-                    relation.column,
-                    relation.target_table,
-                    relation.target_column,
-                    kind,
-                    relation.confidence,
-                    relation.evidence,
-                )
+            if relation.kind == "foreign_key":
+                note = "外键"
+            else:
+                note = "隐式关联推断"
+                if relation.confidence:
+                    note += " %.0f%%" % (relation.confidence * 100)
+            line = "- `%s` -> `%s.%s`（%s）" % (
+                relation.column,
+                relation.target_table,
+                relation.target_column,
+                note,
             )
+            if relation.evidence:
+                line += "：%s" % relation.evidence
+            lines.append(line)
     else:
-        lines.append("未发现外键或可推断的关联字段。")
+        lines.append("- 未发现外键或可推断的关联字段")
     lines.append("")
 
-    lines.append("%s# 样例数据（已脱敏）" % h)
+    lines.append("%s# 抽样数据（已脱敏/截断）" % h)
     lines.append("")
     if profile.samples:
-        keys = list(profile.samples[0].values.keys())
-        lines.append("| " + " | ".join("`%s`" % k for k in keys) + " |")
-        lines.append("| " + " | ".join("---" for _ in keys) + " |")
-        for sample in profile.samples:
-            lines.append("| " + " | ".join(sample.values.get(k, "") for k in keys) + " |")
+        payload = [sample.values for sample in profile.samples]
+        lines.append("```json")
+        lines.append(json.dumps(payload, ensure_ascii=False, indent=2))
+        lines.append("```")
     else:
-        lines.append("（无样例数据）")
+        lines.append("（无抽样数据）")
     lines.append("")
-
-    if profile.notes:
-        lines.append("%s# 补充说明" % h)
-        lines.append("")
-        for note in profile.notes:
-            lines.append("- %s" % note)
-        lines.append("")
-
+    lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -125,3 +122,4 @@ def render_database(profile: DatabaseProfile) -> str:
     for table in profile.tables:
         lines.append(render_table(table, heading_level=2))
     return "\n".join(lines).rstrip() + "\n"
+

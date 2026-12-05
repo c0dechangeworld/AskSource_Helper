@@ -73,7 +73,7 @@ function startRename(w: { id: number; name: string }) {
 }
 
 /* 历史会话：点击恢复进聊天区 */
-const { goHome, goChat } = useUi()
+const { goHome, goChat, goTextToSql } = useUi()
 const { loadSession, sessionId, reset: resetChat } = useChat()
 const openingId = ref<number | null>(null)
 
@@ -230,14 +230,91 @@ function cancelCloseTools(): void {
 
 onBeforeUnmount(() => {
   if (toolsCloseTimer) clearTimeout(toolsCloseTimer)
+  if (moreCloseTimer) clearTimeout(moreCloseTimer)
 })
 
 function onBottomEnter(item: { key: string }, e: MouseEvent): void {
   if (item.key === 'tools') openToolsPanel(e)
+  if (item.key === 'more') openMorePanel(e)
 }
 
 function onBottomLeave(item: { key: string }): void {
   if (item.key === 'tools') closeToolsSoon()
+  if (item.key === 'more') closeMoreSoon()
+}
+
+/* ---------------- 底部「更多」下拉：仅管理员可操作 ---------------- */
+
+const moreOpen = ref(false)
+/** 面板 Teleport 到 body 后的元素引用 */
+const morePanelRef = ref<HTMLElement | null>(null)
+const morePos = ref({ top: 0, left: 0 })
+let moreCloseTimer: ReturnType<typeof setTimeout> | null = null
+
+/** 面板与「更多」按钮同高对齐：顶边直接取按钮顶边，纵向不偏移 */
+function openMorePanel(e: MouseEvent): void {
+  if (moreCloseTimer) {
+    clearTimeout(moreCloseTimer)
+    moreCloseTimer = null
+  }
+  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect()
+  const panelWidth = 200
+  const left = rect.right + 10 + panelWidth > window.innerWidth
+    ? Math.max(8, rect.left - panelWidth - 10)
+    : rect.right + 10
+  morePos.value = { top: rect.top, left }
+  moreOpen.value = true
+}
+
+/** 与「工具」浮层一致：留一点宽限期，鼠标从按钮移到面板上时不闪断 */
+function closeMoreSoon(): void {
+  if (moreCloseTimer) clearTimeout(moreCloseTimer)
+  moreCloseTimer = setTimeout(() => {
+    moreOpen.value = false
+    moreCloseTimer = null
+  }, 120)
+}
+
+function cancelCloseMore(): void {
+  if (moreCloseTimer) {
+    clearTimeout(moreCloseTimer)
+    moreCloseTimer = null
+  }
+}
+
+/** 管理员专属的管理入口：目前只有两个，且点击后都只弹占位提示 */
+const adminMenuItems = [
+  {
+    key: 'rag',
+    label: 'RAG文档管理',
+    icon: 'M7 3h7l4 4v14H7a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM14 3v4h4',
+  },
+  {
+    key: 'texttosql',
+    label: 'TextToSQL管理',
+    icon: 'M4 6h16M4 12h10M4 18h7M16 16l3 3-3 3',
+  },
+]
+
+/** 管理入口：目标页面还没实现，先给一个短暂的居中提示，避免点了没反应 */
+const adminToast = ref('')
+let adminToastTimer: number | undefined
+
+function showAdminToast(message: string): void {
+  adminToast.value = message
+  if (adminToastTimer) window.clearTimeout(adminToastTimer)
+  adminToastTimer = window.setTimeout(() => {
+    adminToast.value = ''
+  }, 2400)
+}
+
+function onMoreAction(item: { key: string; label: string }): void {
+  moreOpen.value = false
+  if (item.key === 'texttosql') {
+    goTextToSql()
+    return
+  }
+  showAdminToast(`${item.label}功能开发中，敬请期待`)
 }
 
 /** 主导航点击：新对话清空当前聊天回到空白画布，其余项暂只切换高亮 */
@@ -566,7 +643,7 @@ watch(isLoggedIn, (v) => {
             type="button"
             class="w-full flex items-center rounded-lg text-[12.5px] text-[#4b4938] hover:bg-white/50 transition"
             :class="collapsed ? 'justify-center h-8' : 'gap-2.5 px-3 py-2'"
-            :title="item.key === 'tools' ? '当前支持的工具' : item.label"
+            :title="item.key === 'tools' ? '当前支持的工具' : item.key === 'more' ? '更多' : item.label"
             @mouseenter="onBottomEnter(item, $event)"
             @mouseleave="onBottomLeave(item)"
           >
@@ -707,5 +784,71 @@ watch(isLoggedIn, (v) => {
         </ul>
       </div>
     </Teleport>
+
+    <!-- 「更多」下拉：仅在管理员且面板打开时渲染；同样 Teleport 避免被 overflow-hidden 裁掉 -->
+    <Teleport to="body">
+      <div
+        v-if="moreOpen && isAdmin"
+        ref="morePanelRef"
+        role="menu"
+        class="fixed z-[100] w-[200px] rounded-xl border border-[#E6E0CC] bg-white p-1.5 shadow-[0_12px_36px_rgba(45,42,30,0.16)]"
+        :style="{ top: `${morePos.top}px`, left: `${morePos.left}px` }"
+        @mouseenter="cancelCloseMore"
+        @mouseleave="closeMoreSoon"
+      >
+        <button
+          v-for="entry in adminMenuItems"
+          :key="entry.key"
+          type="button"
+          role="menuitem"
+          class="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[12px] text-[#3f3d30] hover:bg-[#F7F3E9] transition"
+          @click="onMoreAction(entry)"
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="shrink-0 opacity-70">
+            <path :d="entry.icon" />
+          </svg>
+          <span class="truncate">{{ entry.label }}</span>
+        </button>
+      </div>
+    </Teleport>
+
+    <!-- 管理入口的占位提示：居中短提示，pointer-events-none 不挡操作 -->
+    <Teleport to="body">
+      <div
+        v-if="adminToast"
+        role="status"
+        class="pointer-events-none fixed inset-0 z-[80] flex items-center justify-center"
+      >
+        <div class="rounded-full bg-stone-800 px-5 py-2.5 text-[12.5px] text-white shadow-xl">
+          {{ adminToast }}
+        </div>
+      </div>
+    </Teleport>
   </aside>
 </template>
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -63,7 +63,6 @@ class TableProfile(BaseModel):
     columns: list[ColumnProfile] = Field(default_factory=list, description="核心字段清单")
     relations: list[RelationProfile] = Field(default_factory=list, description="关联线索")
     samples: list[SampleRow] = Field(default_factory=list, description="抽样值（2~3 行）")
-    notes: list[str] = Field(default_factory=list, description="补充说明，如索引、未识别业务含义")
 
 
 class DatabaseProfile(BaseModel):
@@ -73,3 +72,4 @@ class DatabaseProfile(BaseModel):
     generated_at: str
     table_count: int
     tables: list[TableProfile] = Field(default_factory=list)
+

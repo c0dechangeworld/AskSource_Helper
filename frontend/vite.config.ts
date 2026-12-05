@@ -41,6 +41,12 @@ export default defineConfig({
         target: 'http://127.0.0.1:8000',
         changeOrigin: true,
       },
+      // TextToSQL 表画像接口（/texttosql/tables、/texttosql/refresh 等）
+      '/texttosql': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+      },
     },
   },
 })
+

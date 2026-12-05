@@ -27,6 +27,7 @@ import app.context.models  # noqa: F401  将上下文段三张表纳入迁移管
 import app.memory.models  # noqa: F401  将 agent_memories 表纳入迁移管理
 import app.session.models  # noqa: F401  将 chat_* 表纳入迁移管理
 import app.settings.models  # noqa: F401  将 llm_providers 表纳入迁移管理
+import app.texttosql.models  # noqa: F401  将 texttosql_table_docs 表纳入迁移管理
 import app.workspace.models  # noqa: F401  将 workspaces 表纳入迁移管理
 
 # this is the Alembic Config object, which provides
@@ -106,3 +107,4 @@ if context.is_offline_mode():
     run_migrations_offline()
 else:
     run_migrations_online()
+

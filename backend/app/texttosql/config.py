@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 from functools import lru_cache
+from typing import Any
 
 from sqlalchemy.engine import URL, make_url
 
@@ -49,3 +50,31 @@ def get_target_url() -> URL:
 def get_target_database() -> str:
     """当前扫描的库名（用于文档标题与提示信息）"""
     return get_target_url().database or DEFAULT_DATABASE
+
+
+# ---------------------------------------------------------------- Milvus
+
+@lru_cache
+def get_milvus_config() -> dict[str, str]:
+    """Milvus 连接配置：url / token / db_name / collection，全部从 env 读取。"""
+    return {
+        "url": os.getenv("MILVUS_URL", "http://127.0.0.1:19530"),
+        "token": os.getenv("MILVUS_TOKEN", ""),
+        "db_name": os.getenv("MILVUS_DB_NAME", "default"),
+        "collection": os.getenv("MILVUS_COLLECTION", "texttosql_table_docs"),
+    }
+
+
+@lru_cache
+def get_embedding_config() -> dict[str, Any]:
+    """稠密向量配置：model / dim / base_url / api_key。
+
+    维度必须与 Milvus collection 的 dense_vector 严格一致；
+    未配置 api_key 时向量层回退到本地哈希向量（仅保证可跑通）。
+    """
+    return {
+        "model": os.getenv("EMBEDDING_MODEL", "bge-m3"),
+        "dim": int(os.getenv("EMBEDDING_DIM", "1024")),
+        "base_url": os.getenv("EMBEDDING_BASE_URL", ""),
+        "api_key": os.getenv("EMBEDDING_API_KEY", ""),
+    }

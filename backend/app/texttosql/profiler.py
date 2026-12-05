@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import re
 from datetime import date, datetime, time
@@ -156,6 +158,70 @@ async def fetch_columns(conn: AsyncConnection, database: str, table: str) -> lis
         db=database,
         table=table,
     )
+
+
+async def fetch_all_columns(
+    conn: AsyncConnection, database: str
+) -> dict[str, list[dict[str, Any]]]:
+    """一次取全库列信息，按表名分组。
+
+    增量重建时先算指纹判断结构有没有变，只有变了的表才走 profile_table，
+    所以这里必须一次拿全，不能对每张表各查一遍。
+    """
+    rows = await _exec(
+        conn,
+        """
+        SELECT TABLE_NAME AS table_name, COLUMN_NAME AS name, COLUMN_TYPE AS data_type,
+               COLUMN_COMMENT AS comment, IS_NULLABLE AS nullable,
+               COLUMN_DEFAULT AS default_value, COLUMN_KEY AS col_key, EXTRA AS extra
+        FROM information_schema.COLUMNS
+        WHERE TABLE_SCHEMA = :db
+        ORDER BY TABLE_NAME, ORDINAL_POSITION
+        """,
+        db=database,
+    )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        table = row.pop("table_name")
+        grouped.setdefault(table, []).append(row)
+    return grouped
+
+
+def _norm(value: Any) -> str:
+    """指纹规范化：None 用占位符区分空串，类型/注释统一小写并折叠空白。
+
+    括号、逗号两侧的空白一并去掉，`varchar( 50 )` 与 `varchar(50)` 视为同一列。
+    """
+    if value is None:
+        return "∅"
+    text = " ".join(str(value).split()).lower()
+    return re.sub(r"\s*([(),])\s*", r"\1", text)
+
+
+# 规范化规则版本：规则调整时 +1，避免把「规则升级」误报成「表结构变了」
+FINGERPRINT_VERSION = 1
+
+
+def schema_fingerprint(columns: list[dict[str, Any]]) -> str:
+    """对一张表的结构元数据算 sha256；列顺序变化不算结构变更。
+
+    只取结构维度（列名/类型/注释/可空/默认/索引标记/额外属性），
+    枚举取值、抽样值、行数都是数据维度的产物，进指纹会天天误报。
+    """
+    payload = [
+        (
+            _norm(c.get("name")),
+            _norm(c.get("data_type")),
+            _norm(c.get("comment")),
+            _norm(c.get("nullable")),
+            _norm(c.get("default_value")),
+            _norm(c.get("col_key")),
+            _norm(c.get("extra")),
+        )
+        for c in sorted(columns, key=lambda c: _norm(c.get("name")))
+    ]
+    raw = json.dumps([FINGERPRINT_VERSION, payload], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 async def fetch_foreign_keys(conn: AsyncConnection, database: str) -> list[dict[str, Any]]:
@@ -495,8 +561,13 @@ async def profile_table(
     table_comment: str = "",
     key_columns: dict[str, set[str]] | None = None,
     real_fks: list[dict[str, Any]] | None = None,
+    raw_columns: list[dict[str, Any]] | None = None,
 ) -> TableProfile:
-    """生成单表 Table Profile。"""
+    """生成单表 Table Profile。
+
+    raw_columns 由调用方传入时可复用 fetch_all_columns 的结果，
+    增量重建时避免对每张表再查一次 information_schema。
+    """
     key_columns = (
         key_columns
         if key_columns is not None
@@ -505,7 +576,8 @@ async def profile_table(
     real_fks = (
         real_fks if real_fks is not None else await fetch_foreign_keys(conn, database)
     )
-    raw_columns = await fetch_columns(conn, database, table)
+    if raw_columns is None:
+        raw_columns = await fetch_columns(conn, database, table)
 
     try:
         row_count = int(
@@ -543,20 +615,6 @@ async def profile_table(
         for row in await sample_rows(conn, table, [c["name"] for c in raw_columns], row_count)
     ]
 
-    notes: list[str] = []
-    if row_count == 0:
-        notes.append("当前表为空，样例值仅反映字段格式，不代表真实业务数据")
-    empty_comments = [c.name for c in columns if not c.comment]
-    if empty_comments:
-        notes.append("以下字段缺少中文注释：" + "、".join(empty_comments[:12]))
-    unresolved = [
-        c.name for c in columns
-        if not c.is_primary and not c.is_foreign
-        and (c.name.lower().endswith(("_id", "_no")) or c.name.lower() in ("id", "no"))
-    ]
-    if unresolved:
-        notes.append("以下疑似关联字段未能匹配到目标表：" + "、".join(unresolved[:12]))
-
     comment = table_comment or ""
     summary = "%s —— %s" % (table, comment) if comment else "%s —— 未填写表注释" % table
 
@@ -570,7 +628,6 @@ async def profile_table(
         columns=columns,
         relations=relations,
         samples=samples,
-        notes=notes,
     )
 
 
@@ -590,3 +647,5 @@ async def profile_database(conn: AsyncConnection, database: str) -> list[TablePr
         )
         for table in tables
     ]
+
+

@@ -191,7 +191,6 @@ def _profile() -> TableProfile:
         ],
         samples=[SampleRow(values={"id": "1", "bill_no": "PO2024010100001",
                                    "audit_status": "已审核"})],
-        notes=["以下字段缺少中文注释：remark"],
     )
 
 
@@ -200,9 +199,8 @@ def test_render_table_contains_all_sections():
     assert "po_order —— 购货订单" in md
     assert "字段清单" in md
     assert "关联线索" in md
-    assert "样例数据（已脱敏）" in md
-    assert "补充说明" in md
-    assert "| `bill_no` | varchar(50) | 单据编号 |" in md
+    assert "抽样数据（已脱敏/截断）" in md
+    assert "- `bill_no` (varchar(50), [非空])：单据编号" in md
     assert "取值 已审核(5900)" in md
     assert "PO2024010100001" in md
 
@@ -212,8 +210,8 @@ def test_render_table_handles_empty_relations_and_samples():
     profile.relations = []
     profile.samples = []
     md = render_table(profile)
-    assert "未发现外键或可推断的关联字段。" in md
-    assert "（无样例数据）" in md
+    assert "未发现外键或可推断的关联字段" in md
+    assert "（无抽样数据）" in md
 
 
 def test_render_database_lists_every_table():
@@ -226,3 +224,120 @@ def test_render_database_lists_every_table():
     assert "- 表数量：1" in md
     assert "## 表目录" in md
     assert "`po_order` —— 购货订单（6,000 行）" in md
+
+
+# ---------------------------------------------------------------- 结构指纹与增量
+
+def _cols(**overrides):
+    base = {
+        "name": "id",
+        "data_type": "bigint",
+        "comment": "主键",
+        "nullable": "NO",
+        "default_value": None,
+        "col_key": "PRI",
+        "extra": "auto_increment",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_schema_fingerprint_ignores_column_order():
+    a = [_cols(name="id"), _cols(name="bill_no", data_type="varchar(50)", col_key="")]
+    for column in a:
+        column.pop("extra", None)
+    assert profiler.schema_fingerprint(a) == profiler.schema_fingerprint(list(reversed(a)))
+
+
+def test_schema_fingerprint_detects_type_change():
+    old = [_cols(name="amount", data_type="decimal(8,2)", col_key="")]
+    new = [_cols(name="amount", data_type="decimal(12,2)", col_key="")]
+    assert profiler.schema_fingerprint(old) != profiler.schema_fingerprint(new)
+
+
+def test_schema_fingerprint_normalizes_case_and_whitespace():
+    old = [_cols(name="Status", data_type="VARCHAR( 50 )", comment="订单 状态",
+                 col_key="", extra="")]
+    new = [_cols(name="status", data_type="varchar(50)", comment="订单 状态",
+                 col_key="", extra="")]
+    assert profiler.schema_fingerprint(old) == profiler.schema_fingerprint(new)
+
+
+def test_schema_fingerprint_keeps_null_and_empty_default_distinct():
+    null_default = [_cols(name="remark", data_type="varchar(50)",
+                          default_value=None, col_key="", extra="")]
+    empty_default = [_cols(name="remark", data_type="varchar(50)",
+                           default_value="", col_key="", extra="")]
+    assert profiler.schema_fingerprint(null_default) != profiler.schema_fingerprint(empty_default)
+
+
+def test_diff_columns_reports_added_removed_and_type_changed():
+    from app.texttosql.service import diff_columns
+
+    old = [
+        {"name": "id", "data_type": "bigint", "comment": "主键"},
+        {"name": "bill_no", "data_type": "varchar(50)", "comment": "单据编号"},
+    ]
+    new = [
+        {"name": "id", "data_type": "bigint", "comment": "主键"},
+        {"name": "amount", "data_type": "decimal(12,2)", "comment": "金额"},
+    ]
+    result = diff_columns(old, new)
+    assert result["added"] == ["amount"]
+    assert result["removed"] == ["bill_no"]
+    assert result["type_changed"] == []
+    assert result["comment_changed"] == []
+
+
+def test_diff_columns_new_table_has_empty_structure():
+    from app.texttosql.service import _empty_diff
+
+    empty = _empty_diff()
+    assert empty == {
+        "added": [],
+        "removed": [],
+        "type_changed": [],
+        "comment_changed": [],
+    }
+
+
+def test_chunk_text_splits_overlong_single_line():
+    from app.texttosql import vector_index
+
+    chunks = vector_index.chunk_text("A" * 5000)
+    assert len(chunks) > 1
+    assert all(len(c) <= vector_index.CHUNK_SIZE for c in chunks)
+
+
+def test_build_documents_truncates_by_utf8_bytes():
+    from app.texttosql import vector_index
+
+    docs = vector_index.build_documents(
+        "wms",
+        [
+            {
+                "table_name": "t",
+                "table_comment": "注" * 5000,
+                "profile_text": "好" * 30000,
+                "related_tables": ["r%d" % i for i in range(80)],
+            }
+        ],
+    )
+    assert docs
+    assert len(docs[0]["table_comment"].encode("utf-8")) <= vector_index.TABLE_COMMENT_MAX_BYTES
+    assert len(docs[0]["related_tables"]) == vector_index.RELATED_TABLES_MAX
+    assert max(len(d["profile_text"].encode("utf-8")) for d in docs) <= (
+        vector_index.PROFILE_TEXT_MAX_BYTES
+    )
+
+
+def test_content_hash_changes_with_text_and_embedding():
+    from app.texttosql.service import _content_hash
+
+    profile = _profile()
+    assert _content_hash(profile, "bge-m3/1024") == _content_hash(profile, "bge-m3/1024")
+    assert _content_hash(profile, "bge-m3/1024") != _content_hash(profile, "bge-m3/1536")
+
+    changed = _profile()
+    changed.comment = "改过的注释"
+    assert _content_hash(profile, "bge-m3/1024") != _content_hash(changed, "bge-m3/1024")
