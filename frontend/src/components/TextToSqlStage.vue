@@ -38,11 +38,11 @@ const noticeOk = ref(true)
 
 const selectedBrief = computed(() => tables.value.find((t) => t.table === selected.value) || null)
 
-async function loadTables(force = false): Promise<void> {
+async function loadTables(): Promise<void> {
   listLoading.value = true
   listError.value = ''
   try {
-    tables.value = await listTables(force)
+    tables.value = await listTables()
     if (!selected.value && tables.value.length) {
       void selectTable(tables.value[0].table)
     }
@@ -53,7 +53,7 @@ async function loadTables(force = false): Promise<void> {
   }
 }
 
-/** 选中即拉该表的 Markdown 文档 */
+/** 选中即拉该表的 Markdown 文档；过期响应不覆盖当前选中 */
 async function selectTable(table: string): Promise<void> {
   if (selected.value === table && markdown.value) return
   selected.value = table
@@ -61,11 +61,14 @@ async function selectTable(table: string): Promise<void> {
   markdownError.value = ''
   markdownLoading.value = true
   try {
-    markdown.value = await getTableMarkdown(table)
+    const text = await getTableMarkdown(table)
+    if (selected.value !== table) return
+    markdown.value = text
   } catch (e) {
+    if (selected.value !== table) return
     markdownError.value = e instanceof Error ? e.message : '加载表文档失败'
   } finally {
-    markdownLoading.value = false
+    if (selected.value === table) markdownLoading.value = false
   }
 }
 
@@ -82,7 +85,7 @@ async function doRefresh(): Promise<void> {
       // 画像已更新，但向量库这一步失败：必须让人看见，否则检索会缺表
       noticeOk.value = false
       refreshNotice.value = `${summary}；但向量同步失败：${result.vector_error}`
-    } else if (result.vector.documents !== undefined) {
+    } else if (result.vector.documents) {
       noticeOk.value = true
       refreshNotice.value = `${summary}；已同步 ${result.vector.tables} 张表 / ${result.vector.documents} 条文档到 ${result.vector.collection}`
     } else {
@@ -92,7 +95,7 @@ async function doRefresh(): Promise<void> {
 
     selected.value = ''
     markdown.value = ''
-    await loadTables(true)
+    await loadTables()
   } catch (e) {
     noticeOk.value = false
     refreshNotice.value = e instanceof Error ? `重建失败：${e.message}` : '重建失败'

@@ -147,10 +147,12 @@ def test_filter_by_category_and_tags():
     _make("cat_probe_a", category=ToolCategory.SEARCH, tags=["probe"])
     _make("cat_probe_b", category=ToolCategory.DATA, tags=["probe"])
     try:
-        # search 分类里本就有 web_search / read_url，只能断言包含关系
+        # search 分类里本就有 web_search / read_url；data 分类里也有 texttosql 工具，
+        # 只能断言包含关系（新增同类工具不应改断这个用例）
         search = [s.name for s in list_tool_specs(category="search")]
         assert "cat_probe_a" in search and "cat_probe_b" not in search
-        assert [s.name for s in list_tool_specs(category=ToolCategory.DATA)] == ["cat_probe_b"]
+        data = [s.name for s in list_tool_specs(category=ToolCategory.DATA)]
+        assert "cat_probe_b" in data and "cat_probe_a" not in data
         assert {s.name for s in list_tool_specs(["probe"])} == {"cat_probe_a", "cat_probe_b"}
         # 分类与标签是且关系
         assert list_tool_specs(["probe"], category="core") == []

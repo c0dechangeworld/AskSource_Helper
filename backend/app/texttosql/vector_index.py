@@ -75,11 +75,20 @@ async def get_client() -> AsyncMilvusClient:
     return _client
 
 
-def close_client() -> None:
-    """进程退出时释放；不 await，交给事件循环回收。"""
+async def close_client() -> None:
+    """进程退出时释放连接。
+
+    只把引用置空不会关闭底层 gRPC channel，长时间运行的进程会漏连接，
+    所以这里真正 await close()，并且先取局部变量再清全局，避免重入。
+    """
     global _client, _client_loop_id
-    _client = None
-    _client_loop_id = None
+    client, _client, _client_loop_id = _client, None, None
+    if client is None:
+        return
+    try:
+        await client.close()
+    except Exception as exc:  # 关闭失败不影响退出
+        logger.debug("关闭 Milvus 客户端失败：%s", exc)
 
 
 # ---------------------------------------------------------------- 文档组装
@@ -409,3 +418,115 @@ async def sync_tables(database: str, items: list[dict[str, Any]],
         "removed_tables": len(removed_tables or []),
         "embedding": "openai-compatible" if embed_cfg["api_key"] else "local-hash",
     }
+
+
+# ---------------------------------------------------------------- 检索
+
+# 每路召回的条数：融合前比最终要的多取，避免去重后不够
+SEARCH_CANDIDATES = 8
+
+
+def _hit_fields(hit: dict) -> dict[str, Any]:
+    """统一命中行的字段位置：pymilvus 有的版本把输出字段放在 entity 里。"""
+    entity = hit.get("entity")
+    return entity if isinstance(entity, dict) else hit
+
+
+def _rrf_fuse(dense: list[dict], sparse: list[dict], limit: int) -> list[dict]:
+    """把稠密与 BM25 两路命中按 RRF 融合。
+
+    按 table_name 去重（同一张表的分块只算一次分），分块正文按命中顺序拼接，
+    再按融合得分排序取前 limit 张表。纯函数，便于离线测试。
+    """
+    scores: dict[str, float] = {}
+    best: dict[str, dict] = {}
+    texts: dict[str, list[str]] = {}
+
+    for hits in (dense, sparse):
+        seen: set[str] = set()
+        for rank, hit in enumerate(hits):
+            row = _hit_fields(hit)
+            table = str(row.get("table_name") or "")
+            if not table or table in seen:
+                continue
+            seen.add(table)
+            scores[table] = scores.get(table, 0.0) + 1.0 / (60 + rank)
+            if table not in best:
+                best[table] = row
+            text = str(row.get("profile_text") or "")
+            if text and text not in texts.setdefault(table, []):
+                texts[table].append(text)
+
+    ordered = sorted(scores, key=lambda name: scores[name], reverse=True)[: max(1, limit)]
+    fused: list[dict] = []
+    for table in ordered:
+        row = dict(best[table])
+        row["table_name"] = table
+        row["score"] = scores[table]
+        row["profile_text"] = "\n".join(texts.get(table, []))
+        fused.append(row)
+    return fused
+
+
+async def search_table_docs(query: str, database: str, limit: int = 4) -> list[dict]:
+    """检索表描述文档：稠密向量与 BM25 稀疏向量各取一批，本地 RRF 融合。
+
+    任一路失败只降级不抛出（例如未配 Embedding 服务时 BM25 仍可用）；
+    两路都失败才把异常交给调用方。collection 不存在返回空列表。
+    """
+    cfg = get_milvus_config()
+    collection = cfg["collection"]
+    client = await get_client()
+
+    if not await client.has_collection(collection):
+        return []
+
+    try:
+        await client.load_collection(collection_name=collection)
+    except Exception as exc:  # 已加载时服务端会报错，忽略即可
+        logger.debug("Milvus load_collection 失败（可能已加载）：%s", exc)
+
+    expr = 'db_name == "%s"' % _quote(database)
+    output = ["table_name", "table_comment", "profile_text", "related_tables", "domain"]
+
+    dense_hits: list[dict] = []
+    dense_error: Exception | None = None
+    try:
+        vectors = await embed_texts([query])
+        result = await client.search(
+            collection_name=collection,
+            data=vectors,
+            filter=expr,
+            limit=SEARCH_CANDIDATES,
+            output_fields=output,
+            anns_field="dense_vector",
+            search_params={"metric_type": "COSINE"},
+        )
+        dense_hits = list(result[0]) if result else []
+    except Exception as exc:
+        dense_error = exc
+        logger.warning("Milvus 稠密向量检索失败，降级为 BM25：%s", exc)
+
+    sparse_hits: list[dict] = []
+    sparse_error: Exception | None = None
+    try:
+        result = await client.search(
+            collection_name=collection,
+            data=[query],
+            filter=expr,
+            limit=SEARCH_CANDIDATES,
+            output_fields=output,
+            anns_field="sparse_vector",
+            search_params={"metric_type": "BM25"},
+        )
+        sparse_hits = list(result[0]) if result else []
+    except Exception as exc:
+        sparse_error = exc
+        logger.warning("Milvus BM25 检索失败：%s", exc)
+
+    if not dense_hits and not sparse_hits and (dense_error or sparse_error):
+        raise RuntimeError(
+            "Milvus 检索失败：%s" % ((dense_error or sparse_error))
+        )
+
+    return _rrf_fuse(dense_hits, sparse_hits, limit)

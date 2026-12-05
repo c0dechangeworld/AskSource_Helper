@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import random
 import re
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -307,7 +306,7 @@ async def collect_enum_values(
         rows = await _exec(
             conn,
             "SELECT {col} AS v, COUNT(*) AS c FROM {table} "
-            "WHERE {col} IS NOT NULL GROUP BY {col} ORDER BY c DESC LIMIT :limit".format(
+            "WHERE {col} IS NOT NULL GROUP BY {col} ORDER BY c DESC, v ASC LIMIT :limit".format(
                 col=col, table=quote_ident(table)
             ),
             limit=MAX_ENUM_VALUES + 1,
@@ -322,13 +321,17 @@ async def collect_enum_values(
 async def sample_rows(
     conn: AsyncConnection, table: str, columns: list[str], row_count: int
 ) -> list[dict[str, Any]]:
-    """随机取 2~3 行；用随机 OFFSET 而不是 ORDER BY RAND()，避免大表全表排序。"""
+    """按表名确定性取 2~3 行；用 OFFSET 而不是 ORDER BY RAND()，避免大表全表排序。
+
+    随机 offset 会让每次扫描抽到不同的行，样例进而进入内容哈希，导致结构没变
+    也反复重灌向量；这里改用表名做种子，同表同库每次抽到同一批行。
+    """
     if not columns or row_count <= 0:
         return []
     limit = min(SAMPLE_ROWS, row_count)
     offset = max(0, row_count - limit)
     if offset:
-        offset = random.randint(0, offset)
+        offset = int(hashlib.sha256(table.encode("utf-8")).hexdigest(), 16) % (offset + 1)
     try:
         return await _exec(
             conn,
@@ -411,12 +414,18 @@ ALIAS_RELATIONS: dict[str, list[tuple[str, str]]] = {
 async def _overlap(
     conn: AsyncConnection, table: str, column: str, target_table: str, target_column: str
 ) -> tuple[int, int]:
-    """返回 (源列去重取值数, 能在目标表命中的个数)。"""
+    """返回 (源列去重取值数, 能在目标表命中的个数)。
+
+    两侧各取最多 MAX_DISTINCT_FOR_OVERLAP 个不同值：目标表侧若不限行，
+    一张百万行的主表会在每一列、每一个候选目标上各做一次全表 DISTINCT。
+    """
     sql = """
         SELECT COUNT(*) AS total,
                SUM(CASE WHEN y.v IS NOT NULL THEN 1 ELSE 0 END) AS matched
         FROM (SELECT DISTINCT {col} AS v FROM {table} WHERE {col} IS NOT NULL LIMIT :limit) x
-        LEFT JOIN (SELECT DISTINCT {tcol} AS v FROM {ttable} WHERE {tcol} IS NOT NULL) y
+        LEFT JOIN (
+            SELECT DISTINCT {tcol} AS v FROM {ttable} WHERE {tcol} IS NOT NULL LIMIT :limit
+        ) y
                ON x.v = y.v
     """.format(
         col=quote_ident(column),

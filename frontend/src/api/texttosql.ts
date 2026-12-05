@@ -3,9 +3,10 @@
  *
  * 读接口登录即可访问；POST /texttosql/refresh 与 POST /texttosql/vector-index 需要管理员。
  * 注意 markdown 两个接口返回 text/plain，不能走 JSON 解析通道。
+ * 读接口一律只读库，不提供 refresh 参数；要重扫目标库只能调 /refresh。
  */
 
-import { ApiError, ensureFreshToken, getToken, request } from './auth'
+import { ApiError, ensureFreshToken, forceRefreshToken, getToken, request } from './auth'
 import { NETWORK_ERROR_MESSAGE } from '../constants/messages'
 
 /** 单表画像里的一个字段（与后端 schemas.ColumnProfile 对齐） */
@@ -48,7 +49,6 @@ export interface TableProfile {
   columns: ColumnProfile[]
   relations: RelationProfile[]
   samples: SampleRow[]
-  notes: string[]
 }
 
 export interface DatabaseProfile {
@@ -68,22 +68,47 @@ export interface TableBrief {
   time_range: string
 }
 
+/**
+ * 带 Bearer 的 fetch：发送前按需续期，遇 401 刷新一次并重试。
+ * 不用 auth.request 是因为这里要分别消费 JSON / 纯文本两种响应体。
+ */
+async function authedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  const doFetch = async (): Promise<Response> => {
+    const token = getToken()
+    try {
+      return await fetch(path, {
+        ...init,
+        headers: {
+          ...(init.headers || {}),
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      })
+    } catch {
+      throw new ApiError(0, NETWORK_ERROR_MESSAGE)
+    }
+  }
+
+  await ensureFreshToken()
+  let res = await doFetch()
+  if (res.status === 401 && getToken()) {
+    if (await forceRefreshToken()) res = await doFetch()
+  }
+  return res
+}
+
 /** 携带 JWT 的 JSON 请求；与 settings.ts 的 llmRequest 同一套路 */
 async function textToSqlRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
-  await ensureFreshToken()
-  const token = getToken()
   let res: Response
   try {
-    res = await fetch(path, {
+    res = await authedFetch(path, {
       ...options,
       headers: {
         'Content-Type': 'application/json',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
         ...(options.headers || {}),
       },
     })
-  } catch {
-    throw new ApiError(0, NETWORK_ERROR_MESSAGE)
+  } catch (e) {
+    throw e instanceof ApiError ? e : new ApiError(0, NETWORK_ERROR_MESSAGE)
   }
   const text = await res.text()
   let data: unknown = null
@@ -104,16 +129,7 @@ async function textToSqlRequest<T>(path: string, options: RequestInit = {}): Pro
 
 /** 纯文本接口（Markdown）：同样带 Bearer，但不做 JSON 解析 */
 async function textToSqlText(path: string): Promise<string> {
-  await ensureFreshToken()
-  const token = getToken()
-  let res: Response
-  try {
-    res = await fetch(path, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    })
-  } catch {
-    throw new ApiError(0, NETWORK_ERROR_MESSAGE)
-  }
+  const res = await authedFetch(path)
   const text = await res.text()
   if (!res.ok) {
     let detail = `请求失败 (${res.status})`
@@ -128,31 +144,29 @@ async function textToSqlText(path: string): Promise<string> {
   return text
 }
 
-/** 目标库表清单（轻量导航）；refresh=true 会强制重扫库结构 */
-export function listTables(refresh = false): Promise<TableBrief[]> {
-  return textToSqlRequest<TableBrief[]>(`/texttosql/tables${refresh ? '?refresh=true' : ''}`)
+/** 目标库表清单（轻量导航）；只读库，要重扫请用 refreshProfile */
+export function listTables(): Promise<TableBrief[]> {
+  return textToSqlRequest<TableBrief[]>('/texttosql/tables')
 }
 
 /** 单表完整画像 */
-export function getTable(table: string, refresh = false): Promise<TableProfile> {
-  const qs = refresh ? '?refresh=true' : ''
-  return textToSqlRequest<TableProfile>(`/texttosql/tables/${encodeURIComponent(table)}${qs}`)
+export function getTable(table: string): Promise<TableProfile> {
+  return textToSqlRequest<TableProfile>(`/texttosql/tables/${encodeURIComponent(table)}`)
 }
 
 /** 单表 Markdown 文档原文 */
-export function getTableMarkdown(table: string, refresh = false): Promise<string> {
-  const qs = refresh ? '?refresh=true' : ''
-  return textToSqlText(`/texttosql/tables/${encodeURIComponent(table)}/markdown${qs}`)
+export function getTableMarkdown(table: string): Promise<string> {
+  return textToSqlText(`/texttosql/tables/${encodeURIComponent(table)}/markdown`)
 }
 
 /** 整库画像（数据量大，页面只在导出/概览时拉） */
-export function getProfile(refresh = false): Promise<DatabaseProfile> {
-  return textToSqlRequest<DatabaseProfile>(`/texttosql/profile${refresh ? '?refresh=true' : ''}`)
+export function getProfile(): Promise<DatabaseProfile> {
+  return textToSqlRequest<DatabaseProfile>('/texttosql/profile')
 }
 
 /** 整库 Markdown 文档原文 */
-export function getMarkdown(refresh = false): Promise<string> {
-  return textToSqlText(`/texttosql/markdown${refresh ? '?refresh=true' : ''}`)
+export function getMarkdown(): Promise<string> {
+  return textToSqlText('/texttosql/markdown')
 }
 
 /** 单表字段级变化：重建时后端按结构指纹算出来的增删改 */
@@ -201,5 +215,10 @@ export interface RefreshResult {
 /** 增量重建描述并把变动表同步进 Milvus（仅管理员，普通用户 403） */
 export function refreshProfile(): Promise<RefreshResult> {
   return request<RefreshResult>('/texttosql/refresh', { method: 'POST', withAuth: true })
+}
+
+/** POST /texttosql/vector-index：不扫库，把已有画像全量重灌向量库（仅管理员） */
+export function rebuildVectorIndex(): Promise<{ database: string; table_count: number; vector: VectorSyncResult }> {
+  return request('/texttosql/vector-index', { method: 'POST', withAuth: true })
 }
 

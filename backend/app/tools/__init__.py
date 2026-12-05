@@ -9,7 +9,8 @@
 
 from . import current_datetime  # noqa: F401  导入即执行 @register_tool
 from . import read_url  # noqa: F401  导入即执行 @register_tool
+from . import texttosql  # noqa: F401  导入即执行 @register_tool
 from . import web_search  # noqa: F401 导入即执行 @register_tool
 from app.memory import tools as memory_tools  # noqa: F401  导入即注册长期记忆工具
 
-__all__ = ["current_datetime", "memory_tools", "read_url", "web_search"]
+__all__ = ["current_datetime", "memory_tools", "read_url", "texttosql", "web_search"]

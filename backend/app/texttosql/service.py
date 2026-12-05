@@ -62,8 +62,25 @@ def _now_text(value: datetime) -> str:
     return value.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _known_fields(model: type) -> set[str]:
+    """模型声明的字段名集合（pydantic v2 走 model_fields）。"""
+    return set(getattr(model, "model_fields", {}) or {})
+
+
+def _pick(model: type, payload: Any) -> dict[str, Any]:
+    """只保留模型认识的键：旧版本写进 JSON 的字段被删掉后仍能还原，不 500。"""
+    if not isinstance(payload, dict):
+        return {}
+    allowed = _known_fields(model)
+    return {key: value for key, value in payload.items() if key in allowed}
+
+
 def _row_to_profile(row: TextToSqlTableDoc) -> TableProfile:
-    """库里的 JSON 还原成 TableProfile；字段缺失时按 schema 默认值兜底"""
+    """库里的 JSON 还原成 TableProfile；字段缺失按默认值兜底，多出的字段丢弃。
+
+    不做键过滤时，任一次 schema 字段调整都会让历史 profile_json 触发
+    pydantic 校验错误，读接口整页 500。
+    """
     raw: dict[str, Any] = row.profile_json or {}
     return TableProfile(
         table=row.table_name,
@@ -72,9 +89,9 @@ def _row_to_profile(row: TextToSqlTableDoc) -> TableProfile:
         row_count=raw.get("row_count", 0),
         time_range=raw.get("time_range", ""),
         primary_key=list(raw.get("primary_key") or []),
-        columns=[ColumnProfile(**c) for c in (raw.get("columns") or [])],
-        relations=[RelationProfile(**r) for r in (raw.get("relations") or [])],
-        samples=[SampleRow(**s) for s in (raw.get("samples") or [])],
+        columns=[ColumnProfile(**_pick(ColumnProfile, c)) for c in (raw.get("columns") or [])],
+        relations=[RelationProfile(**_pick(RelationProfile, r)) for r in (raw.get("relations") or [])],
+        samples=[SampleRow(**_pick(SampleRow, s)) for s in (raw.get("samples") or [])],
     )
 
 
@@ -256,6 +273,9 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
                 )
                 created += 1
                 pending_vectors.append(profile.table)
+                # 新建表也要记录内容哈希，否则首次同步成功后 vector_fingerprint 仍为空，
+                # 下次刷新会把它当成「上次失败」再灌一遍
+                synced_hashes[profile.table] = content_hash
                 changed.append({"table": profile.table, "kind": "created", "columns": _empty_diff()})
                 continue
 
@@ -332,6 +352,20 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
     }
 
 
+def _text_content_hash(text: str, comment: str, embedding_sig: str) -> str:
+    """对「实际灌进 Milvus 的文本 + 注释 + embedding 签名」求哈希。"""
+    payload = json.dumps(
+        {
+            "text": text,
+            "comment": comment or "",
+            "embedding": embedding_sig,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def _content_hash(profile: TableProfile, embedding_sig: str) -> str:
     """表在当前 embedding 配置下的内容哈希，用作 vector_fingerprint。
 
@@ -339,16 +373,7 @@ def _content_hash(profile: TableProfile, embedding_sig: str) -> str:
     注释）。脱敏规则或渲染格式一变，结构没变但内容变了，必须重新同步，
     所以这里对「渲染文本 + 表注释 + 模型签名」求哈希。
     """
-    payload = json.dumps(
-        {
-            "text": render_table(profile),
-            "comment": profile.comment or "",
-            "embedding": embedding_sig,
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return _text_content_hash(render_table(profile), profile.comment or "", embedding_sig)
 
 
 def _vector_item(profile: TableProfile) -> dict[str, Any]:
@@ -482,6 +507,52 @@ async def build_vector_documents(db: AsyncSession) -> list[dict[str, Any]]:
             }
         )
     return items
+
+
+async def resync_vector_index(db: AsyncSession) -> dict[str, Any]:
+    """把库里已有的画像全量重灌 Milvus（向量库被清空 / 换 collection 后的兜底）。
+
+    与 rebuild_profile 的区别：不扫目标库、不改画像，只读库重新向量化。
+    成功后一并推进 vector_fingerprint，否则下次 refresh 又会把它们当成
+    「上次同步失败」全量重灌一遍。
+    """
+    from . import vector_index
+
+    database = get_target_database()
+    embed_cfg = get_embedding_config()
+    embedding_sig = "%s/%s" % (embed_cfg["model"], embed_cfg["dim"])
+
+    rows = (
+        await db.scalars(
+            select(TextToSqlTableDoc).where(TextToSqlTableDoc.database_name == database)
+        )
+    ).all()
+    if not rows:
+        raise TableNotFound("库里还没有任何表画像，请先重建描述")
+
+    items: list[dict[str, Any]] = []
+    hashes: dict[str, str] = {}
+    for row in rows:
+        profile = _row_to_profile(row)
+        text = row.markdown or render_table(profile)
+        related = sorted({r.target_table for r in profile.relations if r.target_table})
+        items.append(
+            {
+                "table_name": row.table_name,
+                "table_comment": profile.comment or "",
+                "profile_text": text,
+                "related_tables": related,
+            }
+        )
+        hashes[row.table_name] = _text_content_hash(text, profile.comment or "", embedding_sig)
+
+    vector_result = await vector_index.sync_tables(database, items, removed_tables=[])
+    await _mark_vector_synced(db, database, hashes)
+    return {
+        "database": database,
+        "table_count": len(items),
+        "vector": vector_result,
+    }
 
 
 

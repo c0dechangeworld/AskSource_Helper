@@ -6,6 +6,7 @@
 - GET /texttosql/profile                整库结构化画像（读库）
 - GET /texttosql/markdown               整库 Markdown 文档（读库）
 - POST /texttosql/refresh               扫目标库并持久化（管理员）
+- POST /texttosql/vector-index          不扫库，把已有画像全量重灌向量库（管理员）
 
 读接口登录可读且**只读库**：库里没有数据就返回空，不会触发目标库扫描。
 只有管理员点「重建描述」才真正扫库并 upsert 到 texttosql_table_docs。
@@ -109,3 +110,23 @@ async def refresh(
     current_user: CurrentUser = Depends(get_current_admin),
 ) -> dict:
     return await texttosql_service.rebuild_profile(db)
+
+
+@router.post("/vector-index", summary="把已有画像全量重灌向量库（管理员）")
+async def rebuild_vector_index(
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_admin),
+) -> dict:
+    """不扫目标库，只把 texttosql_table_docs 里已有的画像重新写进 Milvus。
+
+    用于「向量库被清空 / 换 collection / 上次同步整批失败」的恢复场景。
+    """
+    try:
+        return await texttosql_service.resync_vector_index(db)
+    except texttosql_service.TableNotFound as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="向量库同步失败：%s: %s" % (exc.__class__.__name__, exc),
+        ) from exc
