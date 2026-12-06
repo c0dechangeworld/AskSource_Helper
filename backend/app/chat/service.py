@@ -245,6 +245,9 @@ async def astream_chat(
         astream_kwargs: dict[str, Any] = {
             "system_prompt": agent_prompt,
             "thinking": use_thinking,
+            # 仅用于 Langfuse 观测：把同一轮问答归到某个会话/用户下
+            "session_id": sid,
+            "user_id": user_id,
         }
         if tool_names is not None:
             astream_kwargs["tool_names"] = tool_names

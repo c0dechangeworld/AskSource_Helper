@@ -33,7 +33,9 @@ class _StubAgent:
     def descriptor(self, thinking):
         return {"platform": self.platform, "model": self.model_name, "thinking": False}
 
-    async def stream(self, history, *, system_prompt=None, thinking=False):
+    async def stream(
+        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None
+    ):
         yield {"type": "segment_start", "segment_id": 1}
         yield {"type": "token", "text": "前半段"}
         yield {"type": "token", "text": "，还在写"}
@@ -47,7 +49,9 @@ class _StubAgent:
 class _QuickAgent(_StubAgent):
     """正常收尾：吐完就结束，用来验证 done 事件与「只落一次库」"""
 
-    async def stream(self, history, *, system_prompt=None, thinking=False):
+    async def stream(
+        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None
+    ):
         yield {"type": "segment_start", "segment_id": 1}
         yield {"type": "token", "text": "完整"}
         yield {"type": "token", "text": "回答"}
@@ -147,7 +151,9 @@ def test_full_answer_is_persisted_once(recorded, monkeypatch):
 class _ToolAgent(_StubAgent):
     """一次工具调用后再来一轮模型：验证工具调用字段落库"""
 
-    async def stream(self, history, *, system_prompt=None, thinking=False):
+    async def stream(
+        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None
+    ):
         yield {"type": "segment_start", "segment_id": 1}
         yield {"type": "token", "text": "先查一下"}
         yield {

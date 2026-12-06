@@ -453,6 +453,8 @@ class ModelAgent:
         system_prompt: str | None = None,
         thinking: bool = False,
         tool_names: Sequence[str] | None = None,
+        session_id: int | None = None,
+        user_id: int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """只发起一次 astream_events(v2)，把图事件逐个翻译成协议事件：
         产出 segment_start* / token* / reasoning* / tool_start* / tool_end* / citations*。
@@ -469,6 +471,10 @@ class ModelAgent:
         thinking 走 context 交给图里的中间件：True 且该行支持深度思考时才换成深度态模型
         （实测 astream_events 的 context kwarg 原样到达 request.runtime.context）。
         tool_names 同理：None=模型池全部工具，[]=禁用所有工具，列表=只给白名单。
+
+        session_id / user_id 只用于观测：启用了 Langfuse 时写进 config.metadata 的
+        langfuse_session_id / langfuse_user_id，同会话的多轮才会被串成一条 trace、
+        也才能按用户过滤。它们不参与提示词，不改变图的行为。
 
         reasoning 是思考增量（只在深度档出现），来自 ReasoningChatOpenAI 接住的
         reasoning_content，与正文 token 分事件下发，不进回答文本也不落库。
@@ -517,7 +523,17 @@ class ModelAgent:
         # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有这个属性
         langfuse_handler = getattr(self, "langfuse_handler", None)
         if langfuse_handler is not None:
-            astream_kwargs["config"] = {"callbacks": [langfuse_handler]}
+            config: dict[str, Any] = {"callbacks": [langfuse_handler]}
+            # Langfuse 只认 metadata 里的 langfuse_* 保留键（见 SDK 的
+            # _parse_langfuse_trace_attributes），其余键原样挂到 trace 上作自定义属性。
+            # 只放非空值：None 会变成字符串 "None"，反而污染按用户/会话的过滤。
+            metadata: dict[str, Any] = {"langfuse_trace_name": "chat"}
+            if session_id is not None:
+                metadata["langfuse_session_id"] = str(session_id)
+            if user_id is not None:
+                metadata["langfuse_user_id"] = str(user_id)
+            config["metadata"] = metadata
+            astream_kwargs["config"] = config
         async for ev in self.agent.astream_events({"messages": messages}, **astream_kwargs):
             kind = ev["event"]
 
