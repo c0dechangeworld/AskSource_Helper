@@ -7,19 +7,24 @@ router 由 app.main 从 .settings.router 显式挂载；包初始化只导出配
 from .llm import (
     MODEL_PROVIDERS,
     THINKING,
+    LangfuseSettings,
     LLMSettings,
     ProviderConfig,
     ProviderOption,
     build_model,
+    get_langfuse_settings,
     get_llm_settings,
 )
 
 __all__ = [
     "MODEL_PROVIDERS",
     "THINKING",
+    "LangfuseSettings",
     "LLMSettings",
     "ProviderConfig",
     "ProviderOption",
     "build_model",
+    "get_langfuse_settings",
     "get_llm_settings",
 ]
+

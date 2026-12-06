@@ -75,7 +75,7 @@ from app.graph.stream_protocol import (
 )
 from app.prompt import build_system_prompt, date_line
 from app.prompt import LOCAL_TZ as LOCAL_TZ  # noqa: F401  兼容测试导入
-from app.settings.llm import build_model, get_llm_settings
+from app.settings.llm import build_model, get_langfuse_settings, get_llm_settings
 from app.settings.models import LlmProvider
 from app.tools.citations import extract_citations
 from app.xml_blocks import join_blocks
@@ -261,6 +261,39 @@ def load_tools() -> list[Any]:
     return ready
 
 
+def _build_langfuse_handler() -> Any:
+    """按 LANGFUSE_* 配置构建一次 callback handler；未配置或未装 SDK 时返回 None。
+
+    为什么不能只靠环境变量：SDK 的 get_client() 只读真正的进程环境变量，而本项目的
+    配置来自 pydantic 读取的 backend/.env —— 两者不通。所以这里显式用 LangfuseSettings
+    的值构造 Langfuse 实例完成注册，CallbackHandler(public_key=...) 才能取到带凭据的客户端。
+
+    进程级单例：callback 内部维护 run 状态并持有后台导出线程，逐请求新建会重复建连。
+    """
+    try:
+        from langfuse import Langfuse
+        from langfuse.langchain import CallbackHandler
+    except ImportError:
+        logger.warning("已配置 LANGFUSE_* 但未安装 langfuse，本次不启用追踪")
+        return None
+
+    settings = get_langfuse_settings()
+    if not settings.enabled():
+        return None
+
+    try:
+        # 构造即注册到进程级资源管理器；后续 CallbackHandler 按 public_key 复用
+        Langfuse(
+            public_key=settings.public_key,
+            secret_key=settings.secret_key,
+            host=settings.base_url,
+        )
+        return CallbackHandler(public_key=settings.public_key)
+    except Exception as exc:  # 观测是旁路，绝不能因为它让对话起不来
+        logger.warning("Langfuse 初始化失败，本次不启用追踪：%s", exc)
+        return None
+
+
 class ModelAgent:
     """一个模型的 chat 模型、工具与编译好的 ReAct 图，并对外提供流式对话
 
@@ -279,6 +312,7 @@ class ModelAgent:
         base_url: str = "",
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         tools: Sequence[Any] | None = None,
+        langfuse_handler: Any = None,
     ) -> None:
         self.platform = platform
         self.model_name = model
@@ -287,6 +321,9 @@ class ModelAgent:
         self.api_key = api_key
         self.base_url = base_url
         self.system_prompt = system_prompt
+        # 观测用的 LangChain callback；None = 未启用（默认），整个流式路径零开销。
+        # 由 build() 传同一份实例进来，不在每个 ModelAgent 里各建一个。
+        self.langfuse_handler = langfuse_handler
         # 工具列表由 ChatManager 整池取一次后传进来；单独实例化（测试、脚本）时才现取。
         # 判的是 is None 而不是真值：空列表是「池里确实没工具」的合法结论，不该再加载一次。
         self.tools: Sequence[Any] = list(tools) if tools is not None else load_tools()
@@ -468,14 +505,20 @@ class ModelAgent:
         turns = _trim_history(turns, getattr(self, "context_size", 200000))
         head = [SystemMessage(content=join_blocks(*head_parts))] if head_parts else []
         messages = [*head, *turns]
-        async for ev in self.agent.astream_events(
-            {"messages": messages},
-            version="v2",
-            context={
+        # callback 走 config 而不是 create_agent：config 在调用期合并，既能覆盖全部
+        # 模型调用（含中间件换模型后的深度态那份），又不影响图本身的复用。
+        astream_kwargs: dict[str, Any] = {
+            "version": "v2",
+            "context": {
                 "thinking": self.effective_thinking(thinking),
                 "tool_names": list(tool_names) if tool_names is not None else None,
             },
-        ):
+        }
+        # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有这个属性
+        langfuse_handler = getattr(self, "langfuse_handler", None)
+        if langfuse_handler is not None:
+            astream_kwargs["config"] = {"callbacks": [langfuse_handler]}
+        async for ev in self.agent.astream_events({"messages": messages}, **astream_kwargs):
             kind = ev["event"]
 
             if kind == "on_chat_model_start":
@@ -617,6 +660,9 @@ class ChatManager:
             tools_error = f"{exc.__class__.__name__}: {exc}"
             logger.warning("工具注册表加载失败，本池退化为纯对话（不带工具）：%s", exc)
 
+        # 整池共用一份 handler：构造一次、池重建时随配置一起重取（管理员可能刚配上密钥）
+        langfuse_handler = _build_langfuse_handler()
+
         for row in rows:
             model = (row.default_model or "").strip()
             if not model:
@@ -637,6 +683,7 @@ class ChatManager:
                     api_key=row.api_key,
                     base_url=row.base_url,
                     tools=tools,
+                    langfuse_handler=langfuse_handler,
                 )
             except Exception as exc:  # 单个模型失败不该拖垮整池
                 errors.append(f"{platform}/{model}：{exc.__class__.__name__}: {exc}")
@@ -792,3 +839,10 @@ class ChatManager:
             f"default={self.default_key} errors={len(self.errors)}"
             f"{f' tools_error={self.tools_error!r}' if self.tools_error else ''}>"
         )
+
+
+
+
+
+
+

@@ -1,0 +1,276 @@
+# ============================================================================
+# Langfuse v4 自托管编排（单机 Docker Compose，独立于 AskSource_Helper 应用栈）
+#
+# 七个服务：langfuse-web / langfuse-worker / postgres / clickhouse / redis /
+#           minio（Langfuse 专用实例）+ minio-init（一次性建桶，完成后退出）
+#
+# 用法：
+#   1) cp .env.example .env && 填齐口令 && chmod 600 .env
+#   2) docker compose up -d
+#   3) 浏览器打开 http://<宿主机>:3100 注册第一个账号（其后就是管理员）
+#
+# ⚠ 宿主端口刻意避开 3000：那台机器上 3000 已被 AskSourceRAG 的 Attu
+#   （Milvus 可视化管理面板）占用。这里 web 用 3100、MinIO 用 3190：
+#     3100  Langfuse Web UI + REST API + OTLP（宿主机访问）
+#     3190  MinIO S3 API（仅调试用；集群内互通不需要它）
+#   3030（worker，只绑 127.0.0.1）是官方默认，不冲突；3123/9050/5472 是
+#   ClickHouse HTTP / MinIO / Postgres 的“避开默认端口”映射，同样只绑回环。
+#
+# ⚠ 不要复用 AskSourceRAG/deploy/milvus-server 里的 asr_minio：
+#   那台 MinIO 是 Milvus 的存储后端，凭据写死在 Milvus 的环境变量里
+#   （SEVERE 级依赖：一动凭据 Milvus 就 Access Key 报错 → 无限重启）。
+#   Langfuse 有自己的桶与生命周期，必须独立实例、独立口令、独立数据卷。
+#
+# ⚠ S3 端点只能写容器内主机名（http://minio:9000），不能写 localhost：
+#   web/worker 从容器里访问，localhost 指向它自己。
+#   MinIO 不支持 virtual-host 风格，所有 S3 段必须 FORCE_PATH_STYLE=true。
+# ============================================================================
+name: langfuse
+
+x-langfuse-env: &langfuse-env
+  # ---- 基础 ----
+  NEXTAUTH_URL: ${NEXTAUTH_URL:?在 .env 设置 NEXTAUTH_URL，如 http://127.0.0.1:3100}
+  DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?在 .env 设置 POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-postgres}
+  SALT: ${SALT:?在 .env 设置 SALT}
+  ENCRYPTION_KEY: ${ENCRYPTION_KEY:?在 .env 设置 ENCRYPTION_KEY（openssl rand -hex 32）}
+  TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-false}
+
+  # ---- ClickHouse（trace/observation 主存储）----
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?在 .env 设置 CLICKHOUSE_PASSWORD}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+
+  # ---- Redis（摄取队列 / 缓存）----
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ${REDIS_AUTH:?在 .env 设置 REDIS_AUTH}
+
+  # ---- 事件批量上传：全量 trace 负载落 MinIO ----
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: ${LANGFUSE_S3_BUCKET:-langfuse}
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: auto
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?在 .env 设置 MINIO_ROOT_USER}
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?在 .env 设置 MINIO_ROOT_PASSWORD}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+
+  # ---- 媒体 / 多模态附件 ----
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: ${LANGFUSE_S3_BUCKET:-langfuse}
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: auto
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_INTERNAL_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
+  # ---- 批量导出（默认关闭，开启时复用同一个桶）----
+  LANGFUSE_S3_BATCH_EXPORT_ENABLED: ${LANGFUSE_S3_BATCH_EXPORT_ENABLED:-false}
+  LANGFUSE_S3_BATCH_EXPORT_BUCKET: ${LANGFUSE_S3_BUCKET:-langfuse}
+  LANGFUSE_S3_BATCH_EXPORT_REGION: auto
+  LANGFUSE_S3_BATCH_EXPORT_ACCESS_KEY_ID: ${MINIO_ROOT_USER}
+  LANGFUSE_S3_BATCH_EXPORT_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD}
+  LANGFUSE_S3_BATCH_EXPORT_ENDPOINT: http://minio:9000
+  LANGFUSE_S3_BATCH_EXPORT_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_BATCH_EXPORT_PREFIX: exports/
+
+  # ---- 关闭外发策略类开关（默认全部放行，无需配置）----
+
+services:
+  # ---------------- Web（UI + REST API + OTLP 接收端）----------------
+  langfuse-web:
+    image: docker.langfuse.com/langfuse/langfuse:${LANGFUSE_IMAGE_TAG:-4}
+    container_name: lf_web
+    restart: unless-stopped
+    # 1g 时 Node 默认堆上限只有约 560MB，Next.js 启动阶段会 Reached heap limit 循环崩溃；
+    # 给到 1536m 并把堆显式抬到 768MB（留出堆外内存给 buffer / native）。
+    mem_limit: ${LANGFUSE_WEB_MEM_LIMIT:-1536m}
+    depends_on: &langfuse-depends-on
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+    ports:
+      # 宿主机 3100：3000 已被 Attu 占用。只绑本机，公网访问走 SSH 隧道或前置 Nginx。
+      - "127.0.0.1:${LANGFUSE_WEB_PORT:-3100}:3000"
+    environment:
+      <<: *langfuse-env
+      NODE_OPTIONS: --max-old-space-size=${LANGFUSE_WEB_HEAP_MB:-768}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET:?在 .env 设置 NEXTAUTH_SECRET（openssl rand -base64 32）}
+      # 首启即建好组织 / 项目 / 密钥，省掉手工点 UI；四组必须同时给或同时留空
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-}
+      # 单机部署，无反向代理；确有用 Nginx/负载均衡时改成实际跳数
+      LANGFUSE_TRUSTED_PROXY_COUNT: ${LANGFUSE_TRUSTED_PROXY_COUNT:-0}
+      LANGFUSE_DISABLE_SIGNUP_ONBOARDING: ${LANGFUSE_DISABLE_SIGNUP_ONBOARDING:-true}
+    networks: [langfusenet]
+    logging: &logrot
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------- Worker（异步写 ClickHouse / 评估任务）----------------
+  langfuse-worker:
+    image: docker.langfuse.com/langfuse/langfuse-worker:${LANGFUSE_IMAGE_TAG:-4}
+    container_name: lf_worker
+    restart: unless-stopped
+    mem_limit: 768m
+    depends_on: *langfuse-depends-on
+    ports:
+      # 仅回环暴露，用于本地排查；不需要可以整段删掉
+      - "127.0.0.1:${LANGFUSE_WORKER_PORT:-3130}:3030"
+    environment:
+      <<: *langfuse-env
+      # 与 web 一致的口令材料（部分 hook 会校验）
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+    networks: [langfusenet]
+    logging: *logrot
+
+  # ---------------- PostgreSQL（组织 / 项目 / 用户 / 密钥，关系型元数据）----------------
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-17}
+    container_name: lf_postgres
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?在 .env 设置 POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      TZ: UTC
+      PGTZ: UTC
+    volumes:
+      - langfuse_postgres_data:/var/lib/postgresql/data
+    networks: [langfusenet]
+    logging: *logrot
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+
+  # ---------------- ClickHouse（trace / observation 主存储，内存大户）----------------
+  clickhouse:
+    # 版本与 Langfuse v4 官方编排对齐（26.3.x 线）；手动改大版本前先看官方升级说明
+    image: clickhouse/clickhouse-server:${CLICKHOUSE_VERSION:-26.3.62.3}
+    container_name: lf_clickhouse
+    restart: unless-stopped
+    user: "101:101"
+    mem_limit: ${CLICKHOUSE_MEM_LIMIT:-1g}
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-clickhouse}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?在 .env 设置 CLICKHOUSE_PASSWORD}
+    volumes:
+      - langfuse_clickhouse_data:/var/lib/clickhouse
+      - langfuse_clickhouse_logs:/var/log/clickhouse-server
+    ports:
+      # 只绑回环；默认端口在这里被刻意挪开，避免与应用栈冲突
+      - "127.0.0.1:${CLICKHOUSE_HTTP_PORT:-3123}:8123"
+      - "127.0.0.1:9050:9000"
+    networks: [langfusenet]
+    logging: *logrot
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  # ---------------- Redis（BullMQ 摄取队列）----------------
+  redis:
+    image: redis:7-alpine
+    container_name: lf_redis
+    restart: unless-stopped
+    mem_limit: 256m
+    command: >
+      --requirepass ${REDIS_AUTH:?在 .env 设置 REDIS_AUTH}
+      --maxmemory-policy noeviction
+    volumes:
+      - langfuse_redis_data:/data
+    networks: [langfusenet]
+    logging: *logrot
+    healthcheck:
+      # 带密码的 PING，否则认证失败会被判不健康
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 3s
+      timeout: 5s
+      retries: 10
+    environment:
+      REDIS_PASSWORD: ${REDIS_AUTH}
+
+  # ---------------- MinIO（Langfuse 专用实例，与 Milvus 那台完全隔离）----------------
+  minio:
+    # minio/minio 官方镜像已关闭匿名拉取；沿用 AskSourceRAG 已验证可拉的社区构建
+    image: pgsty/minio:${MINIO_IMAGE_TAG:-RELEASE.2026-08-04T00-00-00Z}
+    container_name: lf_minio
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?在 .env 设置 MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?在 .env 设置 MINIO_ROOT_PASSWORD}
+    volumes:
+      - langfuse_minio_data:/minio_data
+    command: minio server /minio_data --address ":9000"
+    ports:
+      # 只有调试 S3 直连时才需要；正常链路全在容器网络内
+      - "127.0.0.1:${LANGFUSE_MINIO_PORT:-3190}:9000"
+    networks: [langfusenet]
+    logging: *logrot
+    healthcheck:
+      # pgsty/minio 与官方镜像一致自带 curl；探的是 S3 的就绪端点
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  # ---------------- 一次性建桶（跑完即退出，restart: no）----------------
+  # Langfuse 不会自动建桶：事件上传写不进去时 UI 只报 500，非常难查。
+  # 幂等：--ignore-existing 让重复 up 也不失败。
+  # 刻意不写 `sh -c "... && ..."`：该镜像只保证有 mc 二进制，不保证有 shell；
+  # 用 MC_HOST_lf 环境变量完成端点+凭据绑定，只需一条 mc 命令。
+  minio-init:
+    image: pgsty/mc:${MINIO_MC_IMAGE_TAG:-RELEASE.2026-10-18T00-00-00Z}
+    container_name: lf_minio_init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["mc"]
+    command: ["mb", "--ignore-existing", "lf/${LANGFUSE_S3_BUCKET:-langfuse}"]
+    environment:
+      # 密码会拼进 URL：只能用 URL 安全字符（避免 @ : / ? # %）
+      MC_HOST_lf: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    networks: [langfusenet]
+
+networks:
+  langfusenet:
+    driver: bridge
+
+volumes:
+  langfuse_postgres_data:
+    driver: local
+  langfuse_clickhouse_data:
+    driver: local
+  langfuse_clickhouse_logs:
+    driver: local
+  langfuse_redis_data:
+    driver: local
+  langfuse_minio_data:
+    driver: local
+
+

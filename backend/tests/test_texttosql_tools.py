@@ -20,7 +20,7 @@ from app.tools.texttosql import (
     _validate_readonly,
     _wrap_sql,
 )
-from app.texttosql.vector_index import _rrf_fuse
+from app.texttosql.vector_index import _merge_table_chunks, _rrf_fuse
 
 TOOL_NAMES = {
     "texttosql_list_tables",
@@ -126,6 +126,19 @@ def test_rrf_fuse_dedupes_tables_and_keeps_chunks():
     assert "part1" in order["profile_text"] and "part2" in order["profile_text"]
     assert order["profile_text"].count("part2") == 1
     assert order["score"] > 0
+
+
+def test_merge_table_chunks_joins_same_table_and_stops_at_limit():
+    hits = [
+        {"table_name": "po_order", "profile_text": "seg1", "table_comment": "订单"},
+        {"table_name": "po_customer", "profile_text": "c1", "table_comment": "客户"},
+        {"table_name": "po_order", "profile_text": "seg2", "table_comment": "订单"},
+        {"table_name": "po_order", "profile_text": "seg1", "table_comment": "订单"},
+    ]
+    merged = _merge_table_chunks(hits, limit=2)
+    assert [row["table_name"] for row in merged] == ["po_order", "po_customer"]
+    assert merged[0]["profile_text"] == "seg1\nseg2"
+    assert merged[0]["table_comment"] == "订单"
 
 
 # ---------------------------------------------------------------- 结果格式化

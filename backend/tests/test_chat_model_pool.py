@@ -253,6 +253,9 @@ class _SpyModel(BaseChatModel):
     新协议从 on_chat_model_stream 取正文，只实现 _generate 的桩不会产 stream 帧，
     所以这里两个都给（图在流式路径下先试 _stream，BaseChatModel 的默认实现会报
     NotImplementedError 并回落 _generate，但事件流里就没有 chunk 了）。
+
+    bind_tools 必须实现：create_agent 在调模型前会先 bind 工具，基类默认抛
+    NotImplementedError。返回 self 即可——这个桩不在乎工具，只记录自己被调用过。
     """
 
     tag: str = "off"
@@ -260,6 +263,9 @@ class _SpyModel(BaseChatModel):
     @property
     def _llm_type(self) -> str:
         return "spy"
+
+    def bind_tools(self, tools, **kwargs):  # type: ignore[override]
+        return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
         _called.append(self.tag)
@@ -320,6 +326,9 @@ class _SpyMessagesModel(BaseChatModel):
     @property
     def _llm_type(self) -> str:
         return "spy"
+
+    def bind_tools(self, tools, **kwargs):  # type: ignore[override]
+        return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
         _sent.append(list(messages))
@@ -652,6 +661,9 @@ class _SpyStreamModel(BaseChatModel):
     def _llm_type(self) -> str:
         return "spy"
 
+    def bind_tools(self, tools, **kwargs):  # type: ignore[override]
+        return self
+
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # type: ignore[override]
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content="答案"))])
 
@@ -677,3 +689,4 @@ def test_stream_emits_reasoning_as_separate_events(monkeypatch):
     assert [e["type"] for e in events] == ["segment_start", "reasoning", "reasoning", "token"]
     assert "".join(e["text"] for e in events if e["type"] == "reasoning") == "先想再想"
     assert "".join(e["text"] for e in events if e["type"] == "token") == "答案"
+

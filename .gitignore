@@ -25,3 +25,6 @@ dist/
 # 环境变量与本地配置（切勿提交密钥）
 .env
 .env.*
+# 例外：部署模板要入库（根规则 .env.* 会误伤）
+!deploy/langfuse/.env.example
+

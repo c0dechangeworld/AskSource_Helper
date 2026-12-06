@@ -7,6 +7,8 @@
 - dense_vector 走 OpenAI 兼容的 Embedding 接口；未配置密钥时回退到本地哈希向量，
   只保证「可跑通 + 同文本同向量」，语义质量有限，生产必须配真实模型。
 - sparse_vector 交给 Milvus 内置 BM25 函数自动生成，写入时不显式提供。
+- 检索不在客户端融合：dense + BM25 交给服务端 hybrid_search + RRFRanker，
+  任何一路失败都直接抛错，不做单路降级。
 - 这里不import texttosql.service，避免反向依赖；只吃纯数据。
 
 Milvus 版本要求：内置 BM25 需 2.5+；camelCase 索引参数用 pymilvus 3.x 的 IndexParams。
@@ -21,7 +23,15 @@ import math
 import re
 from typing import Any
 
-from pymilvus import AsyncMilvusClient, DataType, Function, FunctionType, MilvusClient
+from pymilvus import (
+    AnnSearchRequest,
+    AsyncMilvusClient,
+    DataType,
+    Function,
+    FunctionType,
+    MilvusClient,
+    RRFRanker,
+)
 
 from .config import get_embedding_config, get_milvus_config
 
@@ -224,8 +234,8 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
         embeddings = OpenAIEmbeddings(
             model=cfg["model"],
             dimensions=dim,
-            openai_api_key=cfg["api_key"],
-            openai_api_base=cfg["base_url"],
+            api_key=cfg["api_key"],
+            base_url=cfg["base_url"],
             check_embedding_ctx_length=False,
         )
         vectors = await embeddings.aembed_documents(texts)
@@ -422,7 +432,7 @@ async def sync_tables(database: str, items: list[dict[str, Any]],
 
 # ---------------------------------------------------------------- 检索
 
-# 每路召回的条数：融合前比最终要的多取，避免去重后不够
+# 每路召回的条数：服务端融合前比最终要的多取，避免去重后不够
 SEARCH_CANDIDATES = 8
 
 
@@ -435,8 +445,8 @@ def _hit_fields(hit: dict) -> dict[str, Any]:
 def _rrf_fuse(dense: list[dict], sparse: list[dict], limit: int) -> list[dict]:
     """把稠密与 BM25 两路命中按 RRF 融合。
 
-    按 table_name 去重（同一张表的分块只算一次分），分块正文按命中顺序拼接，
-    再按融合得分排序取前 limit 张表。纯函数，便于离线测试。
+    线上检索走 Milvus 服务端 hybrid_search + RRFRanker，不再调用本函数；
+    保留它只为离线比对客户端融合效果，两条路都按 table_name 去重计分。
     """
     scores: dict[str, float] = {}
     best: dict[str, dict] = {}
@@ -468,11 +478,44 @@ def _rrf_fuse(dense: list[dict], sparse: list[dict], limit: int) -> list[dict]:
     return fused
 
 
-async def search_table_docs(query: str, database: str, limit: int = 4) -> list[dict]:
-    """检索表描述文档：稠密向量与 BM25 稀疏向量各取一批，本地 RRF 融合。
+def _merge_table_chunks(hits: list[dict], limit: int) -> list[dict]:
+    """把命中按 table_name 聚成表级结果，拼接同表分块正文。
 
-    任一路失败只降级不抛出（例如未配 Embedding 服务时 BM25 仍可用）；
-    两路都失败才把异常交给调用方。collection 不存在返回空列表。
+    Milvus 的 group_by_field 只能让每组留一条代表，给不出拼接后的完整正文；
+    所以顺序固定为「服务端分组取代表 + 客户端补正文」，不涉及重排序。
+    """
+    order: list[str] = []
+    best: dict[str, dict] = {}
+    texts: dict[str, list[str]] = {}
+
+    for hit in hits:
+        row = _hit_fields(hit)
+        table = str(row.get("table_name") or "")
+        if not table:
+            continue
+        if table not in best:
+            order.append(table)
+            best[table] = row
+        text = str(row.get("profile_text") or "")
+        bucket = texts.setdefault(table, [])
+        if text and text not in bucket:
+            bucket.append(text)
+
+    merged: list[dict] = []
+    for table in order[: max(1, limit)]:
+        row = dict(best[table])
+        row["table_name"] = table
+        row["profile_text"] = "\n".join(texts.get(table, []))
+        merged.append(row)
+    return merged
+
+
+async def search_table_docs(query: str, database: str, limit: int = 4) -> list[dict]:
+    """检索表描述文档：稠密向量 + BM25 由 Milvus 服务端 RRF 融合并分组。
+
+    服务端负责两路召回、RRF 重排与按 table_name 分组，客户端只补同表分块的正文拼接。
+    返回的是表级结果，所以多取候选（limit * 4）再合并，避免分块占满名额后表数不够。
+    collection 不存在返回空列表；服务端报错直接抛给调用方。
     """
     cfg = get_milvus_config()
     collection = cfg["collection"]
@@ -489,44 +532,31 @@ async def search_table_docs(query: str, database: str, limit: int = 4) -> list[d
     expr = 'db_name == "%s"' % _quote(database)
     output = ["table_name", "table_comment", "profile_text", "related_tables", "domain"]
 
-    dense_hits: list[dict] = []
-    dense_error: Exception | None = None
-    try:
-        vectors = await embed_texts([query])
-        result = await client.search(
-            collection_name=collection,
+    vectors = await embed_texts([query])
+    reqs = [
+        AnnSearchRequest(
             data=vectors,
-            filter=expr,
-            limit=SEARCH_CANDIDATES,
-            output_fields=output,
             anns_field="dense_vector",
-            search_params={"metric_type": "COSINE"},
-        )
-        dense_hits = list(result[0]) if result else []
-    except Exception as exc:
-        dense_error = exc
-        logger.warning("Milvus 稠密向量检索失败，降级为 BM25：%s", exc)
-
-    sparse_hits: list[dict] = []
-    sparse_error: Exception | None = None
-    try:
-        result = await client.search(
-            collection_name=collection,
-            data=[query],
-            filter=expr,
+            param={"metric_type": "COSINE"},
             limit=SEARCH_CANDIDATES,
-            output_fields=output,
+            expr=expr,
+        ),
+        AnnSearchRequest(
+            data=[query],
             anns_field="sparse_vector",
-            search_params={"metric_type": "BM25"},
-        )
-        sparse_hits = list(result[0]) if result else []
-    except Exception as exc:
-        sparse_error = exc
-        logger.warning("Milvus BM25 检索失败：%s", exc)
+            param={"metric_type": "BM25"},
+            limit=SEARCH_CANDIDATES,
+            expr=expr,
+        ),
+    ]
 
-    if not dense_hits and not sparse_hits and (dense_error or sparse_error):
-        raise RuntimeError(
-            "Milvus 检索失败：%s" % ((dense_error or sparse_error))
-        )
-
-    return _rrf_fuse(dense_hits, sparse_hits, limit)
+    result = await client.hybrid_search(
+        collection_name=collection,
+        reqs=reqs,
+        ranker=RRFRanker(),
+        limit=max(1, limit) * 4,
+        output_fields=output,
+        group_by_field="table_name",
+    )
+    hits: list[dict] = list(result[0]) if result else []
+    return _merge_table_chunks(hits, limit)

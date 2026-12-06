@@ -9,7 +9,7 @@
 四个工具构成一个闭环：
 1. texttosql_list_tables   先看有哪些表，决定下一张要看的表或检索词；
 2. texttosql_describe_table 看单表画像（字段 / 枚举 / 关联 / 样例）；
-3. texttosql_search_docs   语义检索表文档，问题跨表或不清楚表名时用；
+3. texttosql_search_docs   混合检索表文档（向量 + BM25），问题跨表或不清楚表名时用；
 4. texttosql_query         对目标库执行只读 SELECT，拿真实数据回答。
 
 安全边界（query）：
@@ -286,15 +286,17 @@ class TextToSqlSearchDocsTool(BaseTool):
 
     name: str = "texttosql_search_docs"
     description: str = (
-        "按语义检索表描述文档，返回最相关的若干张表的画像片段。"
-        "当你不知道问题涉及哪张表、或需要跨表找业务概念时先用它；"
+        "混合检索表描述文档（向量语义 + BM25 关键词，服务端 RRF 融合），"
+        "返回最相关的若干张表的画像片段；结果是表级去重后的。"
+        "适合口语化的业务概念、不确定命中哪张表时先用它；"
+        "术语、字段名、表名这类精确词同样能命中。"
         "已知表名就直接用 texttosql_describe_table。"
     )
     args_schema: ClassVar[Any] = SearchDocsArgs
 
     @classmethod
     def available(cls) -> bool:
-        """Milvus 配置默认指向本机；不可达时工具仍挂上，调用时降级返回说明。"""
+        """Milvus 配置默认指向本机；不可达时工具仍挂上，调用时返回失败说明。"""
         return True
 
     async def _arun(self, query: str, limit: int = 3) -> str:

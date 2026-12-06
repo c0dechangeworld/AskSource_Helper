@@ -6,11 +6,16 @@
 """
 
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 始终相对本文件定位 backend/.env，不受启动目录影响：
+# 观测是否开启不该取决于从哪个目录启动 uvicorn。
+_BACKEND_ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
 
 
 class ProviderConfig(BaseModel):
@@ -101,6 +106,40 @@ THINKING: dict[str, dict[str, dict[str, Any]]] = {
 def get_llm_settings() -> LLMSettings:
     """带缓存的 LLM 配置单例"""
     return LLMSettings()
+
+
+class LangfuseSettings(BaseSettings):
+    """Langfuse 观测配置：三项全空 = 完全关闭（默认）。
+
+    密钥来自 Langfuse 项目设置页（pk-lf-… / sk-lf-…）。base_url 指向自托管
+    web 的宿主机地址，后端必须能直连它（容器部署时写服务名，不要写 localhost）。
+
+    单独成一个 Settings 而不是塞进 LLMSettings：那是个按平台嵌套的配置树，
+    加非平台字段会让 resolve_base_url 的 getattr 探测多一处噪音。
+    """
+
+    model_config = SettingsConfigDict(
+        env_file=str(_BACKEND_ENV_FILE),
+        env_file_encoding="utf-8",
+        env_prefix="LANGFUSE_",
+        extra="ignore",
+    )
+
+    public_key: str = ""
+    secret_key: str = ""
+    base_url: str = ""
+
+    def enabled(self) -> bool:
+        """三项齐全才算开启：缺一项的半配置等于没配，静默禁用比半开半关好排查。"""
+        return bool(
+            self.public_key.strip() and self.secret_key.strip() and self.base_url.strip()
+        )
+
+
+@lru_cache
+def get_langfuse_settings() -> LangfuseSettings:
+    """带缓存的 Langfuse 配置单例"""
+    return LangfuseSettings()
 
 
 def _reasoning_delta(chunk: Any) -> str:
@@ -244,3 +283,4 @@ async def test_provider_connection(
             "model_count": count,
         }
     return {"ok": True, "detail": "连接成功，密钥有效", "model_count": count}
+
