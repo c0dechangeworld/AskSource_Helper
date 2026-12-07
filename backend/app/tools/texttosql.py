@@ -23,7 +23,9 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
+import time
 from typing import Any, ClassVar
 
 from langchain_core.tools import BaseTool
@@ -41,6 +43,8 @@ from app.texttosql.render import render_table
 from app.texttosql.schemas import TableProfile
 from app.texttosql.service import TableNotFound
 
+logger = logging.getLogger(__name__)
+
 # 单表画像正文送给模型的上限：一张表的 Markdown 通常 1~3k 字，
 # 再长就别整份塞了 —— 工具结果会留在消息里，之后每轮都要重发。
 PROFILE_TEXT_LIMIT = 6000
@@ -49,9 +53,13 @@ SEARCH_SNIPPET_LIMIT = 800
 # 一次查询最多返回多少行，以及单行单元格的展示上限
 QUERY_ROW_LIMIT = 50
 QUERY_CELL_LIMIT = 80
+# 表清单最多列多少张：全清单会留在消息里反复重发，超出部分引导去检索
+LIST_TABLES_MAX_ROWS = 120
 # 单条 SQL 的语句超时（秒），防止只读查询把目标库拖住
 QUERY_TIMEOUT_SECONDS = 15
-# 禁止出现在只读查询里的关键词（按词边界匹配，避免误伤 update_time 这类列名）
+# 禁止出现在只读查询里的关键词（按词边界匹配，避免误伤 update_time 这类列名）。
+# grant / revoke / call / set / lock / unlock 只可能出现在语句开头，而开头已被限制为
+# SELECT / WITH、分号也已拦多语句，列进来只会误伤 `set_flag` 之外的独立列名（如 `set`）。
 _WRITE_KEYWORDS = (
     "insert",
     "update",
@@ -62,16 +70,15 @@ _WRITE_KEYWORDS = (
     "create",
     "replace",
     "rename",
-    "grant",
-    "revoke",
-    "call",
     "load",
+    "load_file",
     "outfile",
+    "dumpfile",
     "infile",
-    "lock",
-    "unlock",
-    "set",
 )
+# 这三个同时是 MySQL 字符串函数：REPLACE(x,'a','b') / TRUNCATE(n,2) / INSERT(s,1,2,'x')
+# 都是合法只读用法，只在「后面紧跟 (」时放行；REPLACE INTO / TRUNCATE TABLE 仍被拦。
+_FUNCTION_SAFE_KEYWORDS = frozenset({"insert", "replace", "truncate"})
 
 
 # ---------------------------------------------------------------- 入参
@@ -104,24 +111,43 @@ class QueryArgs(BaseModel):
 
 
 def _format_profile(profile: TableProfile) -> str:
-    """把单表画像压成给模型看的文本；正文超限时截断并说明。"""
+    """把单表画像压成给模型看的文本；正文超限时按行截断并说明。
+
+    按行截断而不是按字符：样例值常是 JSON 代码块，字符截断会切在半个对象中间，
+    模型会把残缺 JSON 当成真实结构去写 SQL。
+    """
     # 复用 service 落库时的同一份 Markdown，避免两套渲染规则漂移
     body = render_table(profile)
     if len(body) <= PROFILE_TEXT_LIMIT:
         return body
-    return body[:PROFILE_TEXT_LIMIT] + "\n…（表文档过长，已截断；可用 texttosql_query 直接取数）"
+    kept: list[str] = []
+    used = 0
+    for line in body.splitlines():
+        if used + len(line) + 1 > PROFILE_TEXT_LIMIT:
+            break
+        kept.append(line)
+        used += len(line) + 1
+    return "\n".join(kept) + "\n…（表文档过长，已按整行截断；可用 texttosql_query 直接取数）"
 
 
 def _cell(value: Any, column: str, table: str) -> str:
-    """单元格展示：复用 profiler.mask_value 脱敏，再夹到展示上限。"""
+    """单元格展示：复用 profiler.mask_value 脱敏，再夹到展示上限。
+
+    table 必须传真实表名：mask_value 里有按表名做的精确规则（如 sys_user.name），
+    传库名会让这些规则永久失效。
+    """
     masked = mask_value(table, column, value)
     if len(masked) > QUERY_CELL_LIMIT:
         return masked[:QUERY_CELL_LIMIT] + "…"
     return masked
 
 
-def _format_rows(rows: list[dict[str, Any]], table: str) -> str:
-    """把查询结果压成「一行一条、列名: 值」的紧凑文本，模型好对齐。"""
+def _format_rows(rows: list[dict[str, Any]], table: str = "*") -> str:
+    """把查询结果压成「一行一条、列名: 值」的紧凑文本，模型好对齐。
+
+    table 是 SQL 涉及的表名（结果列可能聚合自多表，取不清时传 "*"）；
+    脱敏以列名为主要依据，表名只用于少数按表区分的规则。
+    """
     if not rows:
         return "（查询成功，没有返回任何行）"
     columns = list(rows[0].keys())
@@ -135,32 +161,98 @@ def _format_rows(rows: list[dict[str, Any]], table: str) -> str:
 # ---------------------------------------------------------------- 只读校验
 
 
+def _strip_comments(sql: str) -> str:
+    """状态机剥注释：跳过字符串字面量内部的 `--` / `#` / `/*…*/`。
+
+    支持 `--`（MySQL 要求后面跟空白/控制字符）、`#`、`/*…*/` 三种注释；
+    引号内的内容原样保留，避免把带 `--` 的字面量截断成未闭合引号。
+    """
+    out: list[str] = []
+    index = 0
+    length = len(sql)
+    quote: str | None = None
+
+    while index < length:
+        char = sql[index]
+        if quote is not None:
+            out.append(char)
+            if char == quote:
+                # SQL 里 '' / "" 表示转义引号，两个连续的引号算一个字符
+                if index + 1 < length and sql[index + 1] == quote:
+                    out.append(quote)
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+
+        if char in ("'", '"'):
+            quote = char
+            out.append(char)
+            index += 1
+            continue
+
+        if char == "#":
+            newline = sql.find("\n", index)
+            index = length if newline < 0 else newline
+            out.append(" ")
+            continue
+
+        if char == "-" and sql.startswith("--", index):
+            # MySQL 只在 `--` 后跟空白/行尾时把它当注释；否则是 a--b 这类表达式
+            following = sql[index + 2 : index + 3]
+            if not following or following.isspace():
+                newline = sql.find("\n", index)
+                index = length if newline < 0 else newline
+                out.append(" ")
+                continue
+
+        if char == "/" and sql.startswith("/*", index):
+            close = sql.find("*/", index + 2)
+            index = length if close < 0 else close + 2
+            out.append(" ")
+            continue
+
+        out.append(char)
+        index += 1
+
+    return "".join(out)
+
+
+def _blank_literals(sql: str) -> str:
+    """把字符串字面量整体替换成 ''，只用于关键词/分号校验。"""
+    bare = re.sub(r"'(?:''|[^'])*'", "''", sql)
+    bare = re.sub(r'"(?:""|[^"])*"', '""', bare)
+    bare = re.sub(r"`(?:``|[^`])*`", "``", bare)
+    return bare
+
+
 def _validate_readonly(sql: str) -> str:
     """校验并规范化只读 SQL；不合格直接抛 ValueError（由工具转成说明文本）。
 
     校验点：
     - 去注释后必须以 SELECT / WITH 开头；
     - 不允许分号夹带第二条语句；
-    - 不允许写操作关键词（按词边界）；
+    - 不允许写操作关键词（按词边界，字符串函数例外）；
     - 必须真的包含 SELECT（WITH 也可能接 UPDATE，拦掉）。
+
+    注释剥离必须走状态机：只用正则删「/*…*/」「--…」会误删字符串里的 `--`，
+    也会漏掉 MySQL 的 `#` 注释（注释里写 set 就会被误判成写操作）。
     """
     raw = sql.strip()
     if not raw:
         raise ValueError("SQL 不能为空")
 
-    # 去掉行注释与块注释，避免用注释绕过前缀校验
-    stripped = re.sub(r"/\*.*?\*/", " ", raw, flags=re.S)
-    stripped = re.sub(r"--[^\n]*", " ", stripped).strip()
+    stripped = _strip_comments(raw).strip()
     stripped = stripped.rstrip(";").strip()
 
     if not re.match(r"^(select|with)\b", stripped, flags=re.I):
         raise ValueError("只允许 SELECT 或 WITH 开头的只读查询")
 
-    # 字符串字面量与反引号标识符先整体抽掉：值里的 create/set、值里的分号
-    # 都不该被当成写关键词或多语句分隔
-    bare = re.sub(r"'(?:''|[^'])*'", "''", stripped)
-    bare = re.sub(r'"(?:""|[^"])*"', '""', bare)
-    bare = re.sub(r"`(?:``|[^`])*`", "``", bare)
+    # 执行层用的文本仍保留字符串字面量（值要原样进 SQL），
+    # 但校验必须在「字面量已抽空」的 bare 上做：值里的 create/set
+    # 不该被当写关键词，值里的分号也不该被当多语句分隔。
+    bare = _blank_literals(stripped)
 
     # 抽掉字面量后仍含分号 = 多条语句
     if ";" in bare:
@@ -170,18 +262,75 @@ def _validate_readonly(sql: str) -> str:
     if re.search(r"\bselect\b", lowered) is None:
         raise ValueError("查询里必须包含 SELECT")
     for keyword in _WRITE_KEYWORDS:
-        if re.search(r"\b%s\b" % keyword, lowered):
+        if keyword in _FUNCTION_SAFE_KEYWORDS:
+            # REPLACE( / TRUNCATE( / INSERT( 是只读字符串函数，放行；
+            # REPLACE INTO、TRUNCATE TABLE 后面不是左括号，仍被拦。
+            pattern = r"\b%s\b(?!\s*\()" % keyword
+        else:
+            pattern = r"\b%s\b" % keyword
+        if re.search(pattern, lowered):
             raise ValueError("只读查询不允许出现 %s" % keyword.upper())
 
     return stripped
 
 
 def _wrap_sql(sql: str, max_rows: int) -> str:
-    """套外层 LIMIT 兜底：模型自己写了 LIMIT 也不怕，外层再夹一次。"""
-    return "SELECT * FROM (%s) AS _texttosql_readonly_sub LIMIT %d" % (sql, max_rows)
+    """对 SQL 做行数兜底：能解析到内层 LIMIT 就取较小值，否则追加 LIMIT。
+
+    不使用 `SELECT * FROM (...) LIMIT n` 包裹：派生表要求列名唯一，
+    `SELECT a.id, b.id FROM ...` 这类合法 SQL 会被数据库以 Duplicate column 拒绝；
+    `WITH` 在 MySQL 5.7 也无法进派生表。执行层另有 fetchmany 限制，本函数只需守住
+    「模型自己写了 LIMIT 9999」这种显式放大的情况，并在其余场景补一个上限。
+    """
+    limit = max(1, min(int(max_rows), QUERY_ROW_LIMIT))
+    match = re.search(r"\blimit\s+(\d+)\s*(?:offset\s+\d+\s*)?$", sql, flags=re.I)
+    if match is None:
+        match = re.search(r"\blimit\s+(\d+)\s*offset\s+\d+", sql, flags=re.I)
+    if match is not None:
+        inner = int(match.group(1))
+        if inner <= limit:
+            return sql
+        start, end = match.span(1)
+        return sql[:start] + str(limit) + sql[end:]
+    return sql.rstrip() + " LIMIT %d" % limit
 
 
 # ---------------------------------------------------------------- 工具
+
+
+# available() 的实连探测结果缓存秒数：工具在每个模型调用前都要被探测一次，
+# 不能每次都 ping 目标库；但又不能永久缓存，否则库恢复后工具不再出现。
+AVAILABILITY_TTL_SECONDS = 120.0
+_availability_cache: tuple[float, bool] | None = None
+
+
+def _probe_target_database(timeout: float = 3.0) -> bool:
+    """带 TTL 的目标库连通性探测；任何异常都当不可用。
+
+    available() 是同步类方法（工具注册表在建池时同步调用），所以这里必须同步返回：
+    复用已缓存的结论，缓存过期则新起一个事件循环跑一次 SELECT 1。
+    建池本身很快，3 秒超时只是防止目标库半开连接把启动拖住。
+    """
+    global _availability_cache
+    now = time.monotonic()
+    if _availability_cache is not None and now - _availability_cache[0] < AVAILABILITY_TTL_SECONDS:
+        return _availability_cache[1]
+
+    ok = False
+    if get_target_database():
+        try:
+            engine = texttosql_service.get_engine()
+            ok = asyncio.run(_ping(engine, timeout))
+        except Exception as exc:
+            logger.debug("目标库探测失败：%s", exc)
+    _availability_cache = (now, ok)
+    return ok
+
+
+async def _ping(engine: Any, timeout: float) -> bool:
+    async with engine.connect() as conn:
+        await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=timeout)
+    return True
 
 
 @register_tool(
@@ -198,15 +347,17 @@ class TextToSqlListTablesTool(BaseTool):
     name: str = "texttosql_list_tables"
     description: str = (
         "列出目标业务库的所有数据表及中文注释。"
-        "回答任何数据问题之前，先用本工具确认有哪些表、表名怎么拼；"
-        "不要凭猜测写表名。"
+        "在不知道表名、或需要目标库全表清单时用；"
+        "已能从问题里认出表，或问题问的是业务口径（单据名、金额、数量）时，"
+        "优先用 texttosql_search_docs 定位表，不必先列全表。"
+        "确认表名后再用 texttosql_describe_table 看字段。"
     )
     args_schema: ClassVar[Any] = ListTablesArgs
 
     @classmethod
     def available(cls) -> bool:
-        """目标库连接串在配置里就当作可用；真正连不上由调用时返回说明。"""
-        return bool(get_target_database())
+        """目标库真连得上才挂进图（探测结果缓存 AVAILABILITY_TTL_SECONDS 秒）。"""
+        return _probe_target_database()
 
     async def _arun(self) -> str:
         database = get_target_database()
@@ -224,14 +375,23 @@ class TextToSqlListTablesTool(BaseTool):
                 "在此之前不要凭猜测回答。" % database
             )
 
+        # 表多时只给前 LIST_TABLES_MAX_ROWS 行：全表清单会一直留在消息里，
+        # 之后每轮都要重发，撑爆上下文比「少看几张表」代价大得多。
+        shown = profiles[:LIST_TABLES_MAX_ROWS]
         lines = ["目标库 %s 共 %d 张表（表名：注释）：" % (database, len(profiles))]
-        for profile in profiles:
+        for profile in shown:
             comment = profile.comment or profile.summary or ""
             lines.append("- %s%s" % (profile.table, "：" + comment if comment else ""))
+        remaining = len(profiles) - len(shown)
+        if remaining > 0:
+            lines.append(
+                "…还有 %d 张表未列出。不要据此认定某张表不存在；"
+                "用 texttosql_search_docs 按业务含义检索更准。" % remaining
+            )
         return "\n".join(lines)
 
     def _run(self) -> str:  # type: ignore[override]
-        raise NotImplementedError("texttosql_list_tables 只提供异步实现，请用 ainvoke/astream")
+        return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"
 
 
 @register_tool(
@@ -248,29 +408,30 @@ class TextToSqlDescribeTableTool(BaseTool):
     name: str = "texttosql_describe_table"
     description: str = (
         "查看一张表的完整画像：字段名与类型、中文注释、枚举取值、关联线索、脱敏样例。"
-        "写查询前先用它确认字段名和取值格式；表名必须来自 texttosql_list_tables。"
+        "写查询前先用它确认字段名和取值格式；表名可来自 texttosql_search_docs "
+        "或 texttosql_list_tables 的返回值，不要凭猜测造表名。"
     )
     args_schema: ClassVar[Any] = DescribeTableArgs
 
     @classmethod
     def available(cls) -> bool:
-        return bool(get_target_database())
+        return _probe_target_database()
 
     async def _arun(self, table: str) -> str:
         table = (table or "").strip()
         if not table:
-            return "表名不能为空，请传 texttosql_list_tables 返回的表名。"
+            return "表名不能为空，请传 texttosql_search_docs 或 texttosql_list_tables 返回的表名。"
         try:
             async with AsyncSessionLocal() as db:
                 profile = await texttosql_service.get_table_profile(db, table)
         except TableNotFound as exc:
-            return "%s。可以先用 texttosql_list_tables 确认表名。" % exc
+            return "%s。可先用 texttosql_search_docs 按业务含义找表，或用 texttosql_list_tables 核对表名。" % exc
         except Exception as exc:
             return "读取表画像失败：%s。" % exc
         return _format_profile(profile)
 
     def _run(self, table: str) -> str:  # type: ignore[override]
-        raise NotImplementedError("texttosql_describe_table 只提供异步实现，请用 ainvoke/astream")
+        return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"
 
 
 @register_tool(
@@ -288,16 +449,22 @@ class TextToSqlSearchDocsTool(BaseTool):
     description: str = (
         "混合检索表描述文档（向量语义 + BM25 关键词，服务端 RRF 融合），"
         "返回最相关的若干张表的画像片段；结果是表级去重后的。"
-        "适合口语化的业务概念、不确定命中哪张表时先用它；"
+        "口语化的业务问题是首选入口：用户按单据名、业务口径描述要查的金额、数量、"
+        "时间范围时，先用本工具定位表，不要先列全表；"
         "术语、字段名、表名这类精确词同样能命中。"
-        "已知表名就直接用 texttosql_describe_table。"
+        "已知准确表名就直接用 texttosql_describe_table，"
+        "本工具返回的表名也可直接传给 texttosql_describe_table。"
     )
     args_schema: ClassVar[Any] = SearchDocsArgs
 
     @classmethod
     def available(cls) -> bool:
-        """Milvus 配置默认指向本机；不可达时工具仍挂上，调用时返回失败说明。"""
-        return True
+        """Milvus 配了地址就当可用；真连不上由调用时返回失败说明。
+
+        不做实连探测：Milvus 不可达时仍有 BM25/稠密单路降级，直接摘掉工具反而让模型
+        失去唯一的检索入口。
+        """
+        return bool(get_target_database())
 
     async def _arun(self, query: str, limit: int = 3) -> str:
         query = (query or "").strip()
@@ -315,12 +482,15 @@ class TextToSqlSearchDocsTool(BaseTool):
             )
         except Exception as exc:
             return (
-                "表文档检索失败：%s。可以改用 texttosql_list_tables + "
-                "texttosql_describe_table 逐张确认。" % exc
+                "表文档检索失败：%s。可先用 texttosql_list_tables 看清表名，"
+                "再用 texttosql_describe_table 确认字段（这是降级路径，不是首选）。" % exc
             )
 
         if not hits:
-            return "没有检索到相关表文档。可以换个说法，或先用 texttosql_list_tables 看全表清单。"
+            return (
+                "没有检索到相关表文档。先换个更贴近表注释的说法再检索一次；"
+                "仍无结果时再用 texttosql_list_tables 看全表清单。"
+            )
 
         lines = ["检索「%s」命中 %d 张表：" % (query, len(hits))]
         for hit in hits:
@@ -334,7 +504,7 @@ class TextToSqlSearchDocsTool(BaseTool):
         return "\n".join(lines)
 
     def _run(self, query: str, limit: int = 3) -> str:  # type: ignore[override]
-        raise NotImplementedError("texttosql_search_docs 只提供异步实现，请用 ainvoke/astream")
+        return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"
 
 
 @register_tool(
@@ -358,7 +528,7 @@ class TextToSqlQueryTool(BaseTool):
 
     @classmethod
     def available(cls) -> bool:
-        return bool(get_target_database())
+        return _probe_target_database()
 
     async def _arun(self, sql: str, max_rows: int = 20) -> str:
         try:
@@ -374,23 +544,30 @@ class TextToSqlQueryTool(BaseTool):
 
         database = get_target_database()
         engine = texttosql_service.get_engine()
-        wrapped = _wrap_sql(statement, rows_limit)
+        statement = _wrap_sql(statement, rows_limit)
 
         try:
             async with engine.connect() as conn:
                 result = await asyncio.wait_for(
-                    conn.execute(text(wrapped)), timeout=QUERY_TIMEOUT_SECONDS
+                    conn.execution_options(stream_results=True).execute(text(statement)),
+                    timeout=QUERY_TIMEOUT_SECONDS,
                 )
-                rows = [dict(row) for row in result.mappings().all()]
+                rows = [
+                    dict(row)
+                    for row in await asyncio.wait_for(
+                        result.mappings().fetchmany(rows_limit),
+                        timeout=QUERY_TIMEOUT_SECONDS,
+                    )
+                ]
         except asyncio.TimeoutError:
             return "查询超时（超过 %d 秒），请缩小范围或加上更具体的过滤条件。" % QUERY_TIMEOUT_SECONDS
         except Exception as exc:
             return "查询执行失败：%s。请检查表名、字段名与语法。" % exc
 
-        return _format_rows(rows, database)
+        return _format_rows(rows)
 
     def _run(self, sql: str, max_rows: int = 20) -> str:  # type: ignore[override]
-        raise NotImplementedError("texttosql_query 只提供异步实现，请用 ainvoke/astream")
+        return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"
 
 
 __all__ = [
@@ -399,3 +576,21 @@ __all__ = [
     "TextToSqlQueryTool",
     "TextToSqlSearchDocsTool",
 ]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

@@ -48,13 +48,22 @@ _SECRET_TOKENS = ("password", "passwd", "pwd", "secret", "api_key", "apikey", "t
 _PHONE_TOKENS = ("mobile", "phone", "tel")
 _EMAIL_TOKENS = ("email", "mail")
 _ADDRESS_TOKENS = ("address", "addr")
+# 证件号 / 银行卡 / 第三方账号：整体打码，连格式都不留
+_IDENTIFIER_TOKENS = (
+    "id_card", "idcard", "cert_no", "certificate_no", "identity_no", "id_no",
+    "bank_no", "bank_card", "account_no", "openid", "unionid", "credit_card",
+)
 # 人名类列（按列名精确匹配，避免误伤商品名/店铺名）
 _PERSON_COLS = {
     "contacts", "nick", "author", "biller_name", "operator_name", "audit_name",
     "check_name", "debtor_name", "consumer_name", "user_name", "target_name",
+    "customer_name", "member_name", "patient_name", "student_name",
+    "contact_name", "linkman", "real_name", "full_name",
 }
 # 长文本类列，只截断不脱敏
 _LONG_TEXT_COLS = {"content", "params", "remark", "remarks", "digest", "description"}
+# 邮箱判定只认完整地址，避免任何带 @ 的普通取值（如 @昵称、SQL 拼接串）被误打码
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[^@\s]+")
 
 
 def _as_text(value: Any) -> str:
@@ -92,7 +101,10 @@ def mask_value(table: str, column: str, value: Any) -> str:
     if any(tok in name for tok in _SECRET_TOKENS):
         return "***"
 
-    if any(tok in name for tok in _EMAIL_TOKENS) or "@" in raw:
+    if any(tok in name for tok in _IDENTIFIER_TOKENS):
+        return "***"
+
+    if any(tok in name for tok in _EMAIL_TOKENS) or _EMAIL_RE.fullmatch(raw):
         if "@" in raw:
             local, _, domain = raw.partition("@")
             return "%s***@%s" % (local[:1], domain)
@@ -656,5 +668,8 @@ async def profile_database(conn: AsyncConnection, database: str) -> list[TablePr
         )
         for table in tables
     ]
+
+
+
 
 

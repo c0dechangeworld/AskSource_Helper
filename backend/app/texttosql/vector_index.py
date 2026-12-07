@@ -510,12 +510,17 @@ def _merge_table_chunks(hits: list[dict], limit: int) -> list[dict]:
     return merged
 
 
-async def search_table_docs(query: str, database: str, limit: int = 4) -> list[dict]:
+async def search_table_docs(query: str, database: str, limit: int = 3) -> list[dict]:
     """检索表描述文档：稠密向量 + BM25 由 Milvus 服务端 RRF 融合并分组。
 
     服务端负责两路召回、RRF 重排与按 table_name 分组，客户端只补同表分块的正文拼接。
-    返回的是表级结果，所以多取候选（limit * 4）再合并，避免分块占满名额后表数不够。
-    collection 不存在返回空列表；服务端报错直接抛给调用方。
+    候选数与分组数都按 limit 放大，既避免分块占满名额后表数不够，也不能少于两路各自的
+    召回需求（SEARCH_CANDIDATES）。
+
+    降级顺序：hybrid（双路 RRF）→ 稠密单路 → BM25 单路。任一层失败只降一层，
+    只有三层都失败才抛错 —— 稠密依赖 embedding 服务、BM25 依赖 Milvus 版本与索引，
+    两个外部依赖同时坏掉的概率远低于单边坏掉，而这个工具被描述为首选入口。
+    collection 不存在返回空列表。
     """
     cfg = get_milvus_config()
     collection = cfg["collection"]
@@ -524,39 +529,98 @@ async def search_table_docs(query: str, database: str, limit: int = 4) -> list[d
     if not await client.has_collection(collection):
         return []
 
+    expr = 'db_name == "%s"' % _quote(database)
+    output = ["table_name", "table_comment", "profile_text", "related_tables", "domain"]
+    top_k = max(1, limit)
+    candidates = max(SEARCH_CANDIDATES, top_k * 4)
+
+    vectors: list[list[float]] | None = None
+    try:
+        vectors = await embed_texts([query])
+    except Exception as exc:  # embedding 服务不可用时仍可退到纯 BM25
+        logger.warning("表文档检索：embedding 失败，将退到 BM25 单路：%s", exc)
+
+    attempts: list[tuple[str, Any]] = []
+    if vectors:
+        attempts.append(
+            (
+                "hybrid",
+                lambda: client.hybrid_search(
+                    collection_name=collection,
+                    reqs=[
+                        AnnSearchRequest(
+                            data=vectors,
+                            anns_field="dense_vector",
+                            param={"metric_type": "COSINE"},
+                            limit=candidates,
+                            expr=expr,
+                        ),
+                        AnnSearchRequest(
+                            data=[query],
+                            anns_field="sparse_vector",
+                            param={"metric_type": "BM25"},
+                            limit=candidates,
+                            expr=expr,
+                        ),
+                    ],
+                    ranker=RRFRanker(),
+                    limit=candidates,
+                    output_fields=output,
+                    group_by_field="table_name",
+                ),
+            )
+        )
+        attempts.append(
+            (
+                "dense",
+                lambda: client.search(
+                    collection_name=collection,
+                    data=vectors,
+                    anns_field="dense_vector",
+                    param={"metric_type": "COSINE"},
+                    limit=candidates,
+                    expr=expr,
+                    output_fields=output,
+                ),
+            )
+        )
+    attempts.append(
+        (
+            "bm25",
+            lambda: client.search(
+                collection_name=collection,
+                data=[query],
+                anns_field="sparse_vector",
+                param={"metric_type": "BM25"},
+                limit=candidates,
+                expr=expr,
+                output_fields=output,
+            ),
+        )
+    )
+
     try:
         await client.load_collection(collection_name=collection)
     except Exception as exc:  # 已加载时服务端会报错，忽略即可
         logger.debug("Milvus load_collection 失败（可能已加载）：%s", exc)
 
-    expr = 'db_name == "%s"' % _quote(database)
-    output = ["table_name", "table_comment", "profile_text", "related_tables", "domain"]
+    last_error: Exception | None = None
+    for name, call in attempts:
+        try:
+            result = await call()
+        except Exception as exc:
+            last_error = exc
+            logger.warning("表文档检索降级：%s 路失败：%s", name, exc)
+            continue
+        hits: list[dict] = list(result[0]) if result else []
+        # 单路 search 不分组，命中可能同表多条，_merge_table_chunks 会去重
+        merged = _merge_table_chunks(hits, limit)
+        if merged:
+            if name != "hybrid":
+                logger.info("表文档检索已降级到 %s 单路，本次命中 %d 张表", name, len(merged))
+            return merged
+        # 该路本次无命中：继续尝试下一路（BM25 对精确词更敏感，常能补上）
 
-    vectors = await embed_texts([query])
-    reqs = [
-        AnnSearchRequest(
-            data=vectors,
-            anns_field="dense_vector",
-            param={"metric_type": "COSINE"},
-            limit=SEARCH_CANDIDATES,
-            expr=expr,
-        ),
-        AnnSearchRequest(
-            data=[query],
-            anns_field="sparse_vector",
-            param={"metric_type": "BM25"},
-            limit=SEARCH_CANDIDATES,
-            expr=expr,
-        ),
-    ]
-
-    result = await client.hybrid_search(
-        collection_name=collection,
-        reqs=reqs,
-        ranker=RRFRanker(),
-        limit=max(1, limit) * 4,
-        output_fields=output,
-        group_by_field="table_name",
-    )
-    hits: list[dict] = list(result[0]) if result else []
-    return _merge_table_chunks(hits, limit)
+    if last_error is not None:
+        raise last_error
+    return []

@@ -104,10 +104,17 @@ def test_readonly_rejects_writes_and_multi_statements(sql):
 # ---------------------------------------------------------------- LIMIT 兜底与融合
 
 
-def test_wrap_sql_always_limits_inner_self_limit():
+def test_wrap_sql_clamps_inner_self_limit_without_derived_table():
+    # 模型自己写的大 LIMIT 被就地改小，且不再用 SELECT * FROM (...) 包裹
+    # （包裹会让 a.id, b.id 这类合法查询撞上 Duplicate column name）
     wrapped = _wrap_sql("SELECT * FROM po_order LIMIT 9999", 20)
-    assert wrapped.endswith("LIMIT 20")
-    assert "LIMIT 9999" in wrapped
+    assert wrapped == "SELECT * FROM po_order LIMIT 20"
+    assert "FROM (SELECT" not in wrapped
+
+
+def test_wrap_sql_keeps_smaller_inner_limit_and_appends_when_absent():
+    assert _wrap_sql("SELECT * FROM po_order LIMIT 5", 20).endswith("LIMIT 5")
+    assert _wrap_sql("SELECT * FROM po_order", 20).endswith("LIMIT 20")
 
 
 def test_rrf_fuse_dedupes_tables_and_keeps_chunks():
