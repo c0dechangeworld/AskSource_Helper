@@ -128,6 +128,22 @@ def mask_value(table: str, column: str, value: Any) -> str:
     return raw
 
 
+def mask_for_export(column: str, value: Any) -> Any:
+    """导出到文件用的脱敏：只打掉绝不该落盘的密钥/证件类字段，其余保持原值与类型。
+
+    与 mask_value 的区别：那个函数产出的是给模型看的展示文本 —— 数值转字符串、
+    NULL 写成 "NULL"、长文本截到 80 字。导出 Excel 时这些加工会让数字没法求和、
+    丢掉长备注，所以这里只做「类型无感」的打码：命中密钥/证件类列名就整体替换成
+    "***"，其他列原样返回（含 None / 数值 / 日期）。
+    """
+    if value is None:
+        return None
+    name = str(column).lower()
+    if any(tok in name for tok in _SECRET_TOKENS) or any(tok in name for tok in _IDENTIFIER_TOKENS):
+        return "***"
+    return value
+
+
 # ---------------------------------------------------------------- 工具
 
 def quote_ident(name: str) -> str:

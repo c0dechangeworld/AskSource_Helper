@@ -32,3 +32,6 @@ htmlcov/
 .env
 .env.*
 !.env.example
+
+# 运行时导出的 Excel（app/tools/excel_export.py 的落盘目录）
+exports/

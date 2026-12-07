@@ -168,6 +168,55 @@ def test_query_tool_rejects_writes_with_a_readable_text():
     assert isinstance(out, str)
 
 
+def test_query_tool_executes_select_through_engine(monkeypatch):
+    """覆盖查询执行路径：服务端游标走 stream()，再异步 fetchmany。
+
+    假连接与真实 AsyncConnection 同形：stream 是 async，结果的
+    mappings().fetchmany 也是 async；旧写法 conn.execution_options(...).execute(...)
+    或 execute(stream_results=True) 都会在这里报「查询执行失败」，
+    本测试因此能在没有 MySQL 的情况下守住这条路径。
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    class _FakeConn:
+        def __init__(self):
+            self.stream_called = False
+
+        async def stream(self, statement, parameters=None, *, execution_options=None):
+            self.stream_called = True
+            assert execution_options is None
+            assert str(statement).startswith("SELECT")
+            rows = [{"bill_no": "PO2024010100001", "status": "已审核"}]
+            return SimpleNamespace(
+                mappings=lambda: SimpleNamespace(
+                    fetchmany=lambda n: _async_return(rows[:n])
+                )
+            )
+
+    async def _async_return(value):
+        return value
+
+    conn = _FakeConn()
+
+    class _FakeEngine:
+        def connect(self):
+            class _Ctx:
+                async def __aenter__(self_inner):
+                    return conn
+
+                async def __aexit__(self_inner, *exc):
+                    return False
+
+            return _Ctx()
+
+    monkeypatch.setattr(texttosql_tools.texttosql_service, "get_engine", lambda: _FakeEngine())
+    out = asyncio.run(TextToSqlQueryTool()._arun(sql="SELECT bill_no, status FROM po_order"))
+    assert "查询执行失败" not in out
+    assert "PO2024010100001" in out and "已审核" in out
+    assert conn.stream_called
+
+
 def test_describe_tool_returns_text_on_blank_table():
     import asyncio
 

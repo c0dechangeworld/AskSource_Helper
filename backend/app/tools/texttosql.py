@@ -274,7 +274,7 @@ def _validate_readonly(sql: str) -> str:
     return stripped
 
 
-def _wrap_sql(sql: str, max_rows: int) -> str:
+def _wrap_sql(sql: str, max_rows: int, *, hard_limit: int = QUERY_ROW_LIMIT) -> str:
     """对 SQL 做行数兜底：能解析到内层 LIMIT 就取较小值，否则追加 LIMIT。
 
     不使用 `SELECT * FROM (...) LIMIT n` 包裹：派生表要求列名唯一，
@@ -282,7 +282,7 @@ def _wrap_sql(sql: str, max_rows: int) -> str:
     `WITH` 在 MySQL 5.7 也无法进派生表。执行层另有 fetchmany 限制，本函数只需守住
     「模型自己写了 LIMIT 9999」这种显式放大的情况，并在其余场景补一个上限。
     """
-    limit = max(1, min(int(max_rows), QUERY_ROW_LIMIT))
+    limit = max(1, min(int(max_rows), hard_limit))
     match = re.search(r"\blimit\s+(\d+)\s*(?:offset\s+\d+\s*)?$", sql, flags=re.I)
     if match is None:
         match = re.search(r"\blimit\s+(\d+)\s*offset\s+\d+", sql, flags=re.I)
@@ -293,6 +293,21 @@ def _wrap_sql(sql: str, max_rows: int) -> str:
         start, end = match.span(1)
         return sql[:start] + str(limit) + sql[end:]
     return sql.rstrip() + " LIMIT %d" % limit
+
+
+async def fetch_rows(sql: str, limit: int, *, timeout: float = QUERY_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+    """执行一条**已校验**的只读 SQL，取至多 limit 行（dict 记录，列序保持 SELECT 顺序）。
+
+    抽成公共函数是为了让 texttosql_query 与 excel_export 共用同一套执行方式：
+    服务端游标必须走 stream()（execute(stream_results=True) 会被 SQLAlchemy 拒绝），
+    再异步 fetchmany。两套写法迟早会漂，导出尤其不能和查询取到不一样的数据。
+    调用方负责只读校验与 LIMIT 兜底，这里不再重复。
+    """
+    engine = texttosql_service.get_engine()
+    async with engine.connect() as conn:
+        result = await asyncio.wait_for(conn.stream(text(sql)), timeout=timeout)
+        rows = await asyncio.wait_for(result.mappings().fetchmany(limit), timeout=timeout)
+    return [dict(row) for row in rows]
 
 
 # ---------------------------------------------------------------- 工具
@@ -542,23 +557,10 @@ class TextToSqlQueryTool(BaseTool):
             rows_limit = 20
         rows_limit = max(1, min(rows_limit, QUERY_ROW_LIMIT))
 
-        database = get_target_database()
-        engine = texttosql_service.get_engine()
         statement = _wrap_sql(statement, rows_limit)
 
         try:
-            async with engine.connect() as conn:
-                result = await asyncio.wait_for(
-                    conn.execution_options(stream_results=True).execute(text(statement)),
-                    timeout=QUERY_TIMEOUT_SECONDS,
-                )
-                rows = [
-                    dict(row)
-                    for row in await asyncio.wait_for(
-                        result.mappings().fetchmany(rows_limit),
-                        timeout=QUERY_TIMEOUT_SECONDS,
-                    )
-                ]
+            rows = await fetch_rows(statement, rows_limit)
         except asyncio.TimeoutError:
             return "查询超时（超过 %d 秒），请缩小范围或加上更具体的过滤条件。" % QUERY_TIMEOUT_SECONDS
         except Exception as exc:
