@@ -1,6 +1,7 @@
 """app 服务配置
 
-从 backend/.env 读取（绝对路径定位，不受启动目录影响），未设置时使用便于本地开发的默认值。
+从 app/.env 读取（绝对路径定位，不受启动目录影响），未设置时使用便于本地开发的默认值。
+各微服务各读各的配置文件：app/.env、auth/.env、codereact/.env，互不共用。
 
 注意：app 服务不持有 JWT 密钥——令牌一律原样转发给 auth 服务的 /auth/introspect 做内省，
 校验逻辑只存在于 auth 侧。因此这里刻意没有任何 jwt_* 配置，也避免密钥在多个服务间复制。
@@ -11,8 +12,8 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# app 服务配置文件：始终相对本文件定位（backend/.env），不受启动目录影响
-_APP_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+# app 服务配置文件：始终相对本文件定位（app/.env），不受启动目录影响
+_APP_ENV_FILE = Path(__file__).resolve().parent / ".env"
 
 
 class Settings(BaseSettings):
@@ -43,13 +44,12 @@ class Settings(BaseSettings):
     # 缓存条数上限：防止海量一次性令牌把内存撑爆（超出后按 LRU 淘汰）
     introspect_cache_max_entries: int = 2048
 
-    # ---- CodeReAct 沙箱执行面 ----
-    # direct = 本机直连 codereact 模块（本地开发默认）；
-    # remote = 调用独立部署的 codereact-http（沙箱容器），主进程不装 .[codereact] 重依赖
-    codereact_transport: str = "direct"
-    codereact_url: str = "http://127.0.0.1:8765"
+    # ---- CodeReAct 沙箱执行面（MCP over streamable HTTP）----
+    # 沙箱跑在独立容器里，只暴露 MCP 端点；主进程当 MCP 客户端，
+    # 不装 pandas/pymysql 这类只在沙箱里用的重依赖。
+    codereact_mcp_url: str = "http://127.0.0.1:8765/mcp"
+    # 必须与容器侧 CODEREACT_TOKEN 一致：服务端拒绝无鉴权启动
     codereact_token: str = ""
-    codereact_timeout_seconds: float = 120.0
     # 共享产物卷在 app 侧的挂载点（沙箱侧对应 CODEREACT_ARTIFACT_DIR）；
     # 空 = <backend>/var/codereact，与沙箱默认值一致，便于同机开发
     codereact_artifact_dir: str = ""

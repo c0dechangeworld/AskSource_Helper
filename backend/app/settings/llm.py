@@ -2,7 +2,7 @@
 
 设计要点：把各平台深度思考的参数差异做成一张数据表 THINKING，
 切换模型 / 开关深度思考时查表拼参数，再交给 langchain 的 create_agent 使用。
-配置优先从环境变量 / backend/.env 读取，风格与 auth/config.py 保持一致。
+配置优先从环境变量 / app/.env 读取，风格与 auth/config.py 保持一致。
 """
 
 from functools import lru_cache
@@ -13,9 +13,9 @@ from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# 始终相对本文件定位 backend/.env，不受启动目录影响：
+# 始终相对本文件定位 app/.env，不受启动目录影响：
 # 观测是否开启不该取决于从哪个目录启动 uvicorn。
-_BACKEND_ENV_FILE = Path(__file__).resolve().parent.parent.parent / ".env"
+_APP_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 
 class ProviderConfig(BaseModel):
@@ -68,7 +68,7 @@ class LLMSettings(BaseSettings):
     """LLM 平台集合配置；未配置的平台为 None"""
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_APP_ENV_FILE),
         env_file_encoding="utf-8",
         # 嵌套字段靠双下划线映射（如 DEEPSEEK__API_KEY -> deepseek.api_key），
         # 不设这个分隔符时 .env 里的平台配置会被 extra="ignore" 静默丢掉。
@@ -119,7 +119,7 @@ class LangfuseSettings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=str(_BACKEND_ENV_FILE),
+        env_file=str(_APP_ENV_FILE),
         env_file_encoding="utf-8",
         env_prefix="LANGFUSE_",
         extra="ignore",

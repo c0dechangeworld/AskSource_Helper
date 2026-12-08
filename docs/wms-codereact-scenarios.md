@@ -120,10 +120,28 @@ CodeReAct 需要读取 `cashier_record.target_account`、`data_consumer.phone`�
 - 沙箱默认禁止网络与子进程，文件只能写进本次产物目录、读不到 `.env`/私钥；
 - 结果走文件协议，用户代码往 stdout 写垃圾不会打坏整次运行。
 
-## 五、接入（MCP client 配置）
+## 五、接入（MCP）
 
-codereact 以 MCP stdio server 形式提供三个工具（`describe_dataset` / `run_analysis` / `get_artifact`），
-入口脚本 `codereact-mcp`（等价 `python -m codereact.server`）。任何支持 MCP 的客户端都可以挂：
+codereact 以 MCP server 形式提供三个工具（`describe_dataset` / `run_code` / `get_artifact`），
+入口脚本 `codereact-mcp`（等价 `python -m codereact.server`）。两种传输：
+
+**1. streamable HTTP（容器部署，产品链路唯一方式）**
+
+`CODEREACT_MCP_TRANSPORT=streamable-http` 启动后监听 `http://<host>:<port><path>`
+（默认 `127.0.0.1:8765/mcp`）。所有请求（含 `/health`）都要求 `Authorization: Bearer $CODEREACT_TOKEN`，
+未配置 token 直接拒绝启动。app 侧把 `CODEREACT_MCP_URL` 指向该地址即可。
+
+`run_code` 同时返回两份内容：`content` 是给模型看的渲染文本（外部客户端行为不变），
+`structuredContent` 是原始 `RunResult` —— app 侧的信封直接取后者，不解析文本。
+
+每个工具都带 `meta.codereact/kind`（`run` / `describe` / `artifact`）：客户端据此决定挂哪些工具、
+哪些结果要记进运行事实。**工具名、参数、默认值、描述都由服务端决定**，app 只按
+`list_tools` 的发现结果生成工具面，所以服务端加工具/改参数不需要改 app。
+
+会话隔离走请求头 `X-CodeReAct-Session`（stdio 无该头 = 进程级单会话），不占工具参数——
+会话标识对模型是噪音，也不该出现在 schema 里。
+
+**2. stdio（外部 MCP 客户端）**
 
 ```json
 {
@@ -140,78 +158,110 @@ codereact 以 MCP stdio server 形式提供三个工具（`describe_dataset` / `
 }
 ```
 
-安装：`pip install -e ".[codereact]"`（后端主依赖不需要 pandas/matplotlib/mcp）。
+安装：`pip install -e ".[codereact]"`（主依赖已含 `mcp`；pandas/matplotlib 只给沙箱）。
 `cwd` 指向 `backend/`，server 自身与沙箱子进程（`python -m codereact.runner`）都要能 import 到 `codereact` 包。
 
 ### 环境变量
 
-| 变量 | 作用 | 默认 |
-|---|---|---|
-| `CODEREACT_DATABASE_URL` | 目标库连接串（优先级最高） | —— |
-| `TEXTTOSQL_DATABASE_URL` | 与 app 的 TextToSQL 共用只读账号 | —— |
-| `APP_DATABASE_URL` | 取 backend/.env 的连接，库名换成 `CODEREACT_DB` | —— |
-| `CODEREACT_DB` | 库名 | `wms` |
-| `CODEREACT_ARTIFACT_DIR` | 产物根目录 | `<backend>/var/codereact` |
-| `CODEREACT_RETENTION_HOURS` | run 目录保留时长，`<=0` 表示不限时长 | `24` |
-| `CODEREACT_MAX_RUNS` | run 目录数量上限，超出删最老 | `100` |
+沙箱有**自己的配置文件** `backend/codereact/.env`（模板：`codereact/.env.example`），
+不读 `backend/app/.env`。优先级：真实进程环境变量 > `codereact/.env`；
+配置文件位置可用 `CODEREACT_ENV_FILE` 指向别处（容器挂载时用）。
 
-产物默认只列**本次会话**（MCP server 进程生命周期）内创建的 run；
+| 变量 | 侧 | 作用 | 默认 |
+|---|---|---|---|
+| `CODEREACT_MCP_URL` | app | MCP 端点地址（streamable HTTP） | `http://127.0.0.1:8765/mcp` |
+| `CODEREACT_TOKEN` | app / 沙箱 | 两侧共用的 Bearer token；沙箱侧未设置则拒绝启动 | —— |
+| `CODEREACT_ARTIFACT_DIR` | app / 沙箱 | 共享产物卷在两侧的挂载点（各自配置） | `<backend>/var/codereact` |
+| `CODEREACT_ENV_FILE` | 沙箱 | 配置文件路径（默认 `backend/codereact/.env`） | —— |
+| `CODEREACT_MCP_TRANSPORT` | 沙箱 | `stdio` / `streamable-http` | `stdio` |
+| `CODEREACT_MCP_HOST` / `CODEREACT_MCP_PORT` / `CODEREACT_MCP_PATH` | 沙箱 | 监听地址 | `127.0.0.1` / `8765` / `/mcp` |
+| `CODEREACT_MCP_MAX_CONCURRENCY` | 沙箱 | 同时执行的 run 上限 | `4` |
+| `CODEREACT_DATABASE_URL` | 沙箱 | 目标库连接串（优先级最高） | —— |
+| `TEXTTOSQL_DATABASE_URL` | 沙箱 | 与 app 的 TextToSQL 共用只读账号 | —— |
+| `APP_DATABASE_URL` | 沙箱 | 只有目标库、库名换成 `CODEREACT_DB` 时用 | —— |
+| `CODEREACT_DB` | 沙箱 | 库名 | `wms` |
+| `CODEREACT_RETENTION_HOURS` | 沙箱 | run 目录保留时长，`<=0` 表示不限时长 | `24` |
+| `CODEREACT_MAX_RUNS` | 沙箱 | run 目录数量上限，超出删最老 | `100` |
+
+`load_env()` 只在入口（`codereact-mcp` / `python -m codereact.runner`）显式调用，
+不覆盖已有的环境变量；app 进程 import codereact 的部分模块时不会把沙箱凭据灌进环境。
+
+产物默认只列**本次会话**（同一个 `session_id`）内创建的 run；
 `get_artifact(name, include_history=True)` 才翻历史 run。超龄/超额的 run 目录会在每次
-`run_analysis` 时顺手删掉，产物要留久请自行拷走或调大上面两个变量。
+`run_code` 时顺手删掉，产物要留久请自行拷走或调大上面两个变量。
 
 ### 与产品对话链路的关系
 
-产品对话链路已经内置接入（不走 MCP 客户端），分工是「主 agent 下发任务书、代码代理闭环」：
+产品链路统一走 MCP 客户端（没有 direct 直连分支），分工是「主 agent 下发任务书、代码代理闭环」：
 
 - 主 agent（`app/chat`）只做意图理解、任务下发（`analyze_data` 工具，任务书 = 目标/背景口径/期望产出）、
   结果解释与追问；它不写代码、也看不到报错；
 - 代码代理（`app/codeagent`）持有「生成代码 → 沙箱执行 → 报错修复」的完整闭环
   （`runner.run_task`，预算：模型 8 轮 / 执行 5 次 / 240 秒），修错过程不进主对话上下文，
   只回一个信封（结论 / 结构化结果 / 产物 / 【待确认】问题）；
-- 代码代理的执行面就是本包的沙箱能力（`describe_dataset` / `run_code`，直连
-  `codereact.sandbox`，不经 MCP stdio）；语义不确定（口径/用哪张表）时子代理交回
-  【待确认】问题，由主 agent 向用户追问，不替用户猜。
+- 代码代理的执行面是容器里的 MCP 端点（`app/codeagent/mcp_hooks.py` 当客户端连
+  `CODEREACT_MCP_URL`）：`run_code` 取 `structuredContent` 记进信封、`content` 回给模型；
+  每次工具调用新建一次 MCP 会话（握手开销远小于一次 SQL），不把半死会话留在进程里；
+- app 主进程**完全不 import `codereact` 包**：截断/排版/兜底打码规则是
+  `app/codeagent/rendering.py` 与 `masking.py` 里的逐字副本，由
+  `tests/test_codereact_parity.py` 与沙箱侧对照钉死（改一边忘另一边会被测试拦下）；
+- 语义不确定（口径/用哪张表）时子代理交回【待确认】问题，由主 agent 向用户追问，不替用户猜。
 
-MCP 形态（`codereact-mcp`）保留给外部客户端接入：配置见上方 mcpServers 示例，
-六个场景也可以先在外部 MCP 客户端里跑通。
+### 观测（Langfuse）
 
-### 独立部署（沙箱与 app 分进程 / 分容器）
+`run_task` 把主图的 callbacks 原样透传给子代理的**模型调用与工具调用**，所以
+`analyze_data` 下面能看到：第几轮模型生成了什么代码、每次 `run_code` / `describe_dataset`
+的输入与输出。工具 span 的 output 就是渲染后的运行报告（执行成功/失败、`sql_calls`、
+耗时、产物清单、最后一次错误），metadata 带 `langfuse_session_id`、`code_agent_tool`、
+`code_agent_attempt`。
 
-`CODEREACT_TRANSPORT=remote` 时，app 主进程不再直连 `codereact.sandbox`，改为调用
-`codereact-http`（`codereact/http_server.py`，标准库 HTTP JSON 服务，零额外依赖）：
+沙箱容器内部**不在**这条 trace 里：SQL 明细、子进程、产物内容发生在另一个进程，
+MCP 传输不携带 Langfuse 上下文。需要再往下钻时，得在容器里接 OTel 并把
+`traceparent` 透传进 MCP 请求头（当前未实现）。
+
+### 容器部署（沙箱与 app 分进程 / 分容器）
+
+沙箱容器装 `.[codereact]`，以 MCP streamable HTTP 启动。配置二选一：
+
+```bash
+# 方式 A：挂/拷 codereact/.env 进容器，再用 CODEREACT_ENV_FILE 指过去
+docker run -v /srv/codereact/.env:/etc/codereact/.env:ro \
+           -e CODEREACT_ENV_FILE=/etc/codereact/.env \
+           ... codereact-mcp
+
+# 方式 B（推荐）：不挂文件，直接注入环境变量（优先级高于文件）
+CODEREACT_MCP_TRANSPORT=streamable-http \
+CODEREACT_MCP_HOST=0.0.0.0 \
+CODEREACT_MCP_PORT=8765 \
+CODEREACT_TOKEN=<与 app 侧一致> \
+CODEREACT_ARTIFACT_DIR=/var/codereact \
+CODEREACT_DATABASE_URL=<只读账号连接串> \
+codereact-mcp
+```
+
+两种方式都不读 `backend/app/.env`：沙箱的库账号、token、监听地址与 app 服务是两套配置。
+
+app 主进程只配 `CODEREACT_MCP_URL=http://<容器地址>:8765/mcp` 与同一个
+`CODEREACT_TOKEN`；主进程不再需要 `pymysql` / `pandas`，建池时由
+`app/codeagent.available()` 握手 + 列工具探活，连不上就不挂 `analyze_data`。
 
 | 端点 | 作用 |
 |---|---|
-| `GET /health` | `available()` 探活；不通就不挂载 `analyze_data` |
-| `POST /describe` | 表清单 / 表结构，返回 `{text}` |
-| `POST /run` | 返回 `{rendered, result}`，`result` 是原始 `RunResult`（JSON-safe、已脱敏） |
-| `POST /artifact` | 按会话取产物，返回 `{text}` |
+| `POST /mcp` | MCP streamable HTTP 传输（三个工具都在这里） |
+| `GET /health` | 容器探活，同样要求 Bearer |
 
-所有端点要求 `Authorization: Bearer $CODEREACT_HTTP_TOKEN`；服务默认只监听
-`127.0.0.1:8765`，来源限制由部署侧网络策略负责，容器加固（无网 / 只读根 fs /
-独立 uid / cgroup）仍是外层的事。
-
-| 变量 | 侧 | 作用 | 默认 |
-|---|---|---|---|
-| `CODEREACT_TRANSPORT` | app | `direct` / `remote` | `direct` |
-| `CODEREACT_URL` | app | 沙箱 HTTP 地址 | `http://127.0.0.1:8765` |
-| `CODEREACT_TOKEN` | app | 与沙箱侧 token 一致 | 空 |
-| `CODEREACT_TIMEOUT_SECONDS` | app | HTTP 客户端超时 | `120` |
-| `CODEREACT_ARTIFACT_DIR` | app / 沙箱 | 共享产物卷在两侧的挂载点（各自配置） | `<backend>/var/codereact` |
-| `CODEREACT_HTTP_TOKEN` | 沙箱 | 服务鉴权 token，未设置则拒绝启动 | —— |
-| `CODEREACT_HTTP_HOST` / `CODEREACT_HTTP_PORT` | 沙箱 | 监听地址 | `127.0.0.1` / `8765` |
-| `CODEREACT_HTTP_MAX_CONCURRENCY` | 沙箱 | 同时执行的 run 上限 | `4` |
+- 服务默认 `stateless_http=True`：不依赖上一次请求建立的会话状态，便于放在负载均衡后面；
+- 并发 run 由 `CODEREACT_MCP_MAX_CONCURRENCY` 限制（默认 4），超出排队而不是把内存打满；
+- 来源限制与容器加固（无网 / 只读根 fs / 独立 uid / cgroup）仍是部署侧的事，
+  MCP server 自己是软沙箱。
 
 会话与产物：
 
 - `session_id` 由 `ModelAgent.astream` 写进图上下文，经 `analyze_data → run_task → hooks`
-  一路带到沙箱；每个 run 目录落盘 `.session` 记录归属，不依赖进程内会话字典；
+  作为 MCP 请求头 `X-CodeReAct-Session` 带到沙箱；每个 run 目录落盘 `.session` 记录归属，
+  不依赖进程内会话字典；
 - app 侧 `GET /artifacts/download?session_id=&run_id=&name=` 先查 DB 会话归属，再比对
   `.session`，跨用户一律 404；信封里的产物是 markdown 下载链接，前端
   `ChatMarkdown` 拦截点击、带 Bearer 取 Blob 后触发下载；
 - 两侧必须挂载同一份共享卷。若没有共享卷，需要把产物层换成对象存储 + 预签名 URL
   （当前实现按共享卷假设）。
-
-`direct`（默认）保持本机直连，适合本地开发，此时主进程需要 `pymysql`；
-`remote` 时 `.[codereact]` 只装沙箱容器。灰度切换只改 `CODEREACT_TRANSPORT`，
-`runner.run_task` / `analyze_data` / 主 agent 链路都不用动。

@@ -1,7 +1,10 @@
-"""工具结果的文本渲染：MCP server 与 app 侧代码代理（app/codeagent）共用一套格式。
+"""工具结果的文本渲染：MCP server 侧的唯一实现。
 
 从 server.py 抽出：截断口径、排版、密钥兜底打码这些「给模型看的文本」规则只该
-有一份，两个消费方（MCP 工具 / 代码代理的子代理工具）看到的格式才不会漂移。
+有一份，MCP 的 content 与 structuredContent 才不会各说各话。
+
+app 侧（app/codeagent/rendering.py）有一份逐字副本：主进程不再 import codereact
+包，两边由 tests/test_codereact_parity.py 对照钉死，改这里要同步改那边。
 
 本模块遵守 codereact 包约定：不 import app.*。除 search_tables 按需 import
 dataset（依赖 pymysql）外，其余都是纯文本处理 —— 主依赖环境 import 本模块不炸。
@@ -16,6 +19,7 @@ from typing import Any
 from .masking import redact_text
 
 __all__ = [
+    "DEFAULT_ARTIFACT_HINT",
     "PROFILE_TEXT_LIMIT",
     "clip",
     "format_size",
@@ -29,6 +33,9 @@ __all__ = [
 # 送给模型的单条工具文本上限：工具结果会留在消息里，之后每轮重发
 PROFILE_TEXT_LIMIT = 6000
 
+# 产物取回提示：沙箱侧有 get_artifact 工具，app 侧代码代理没有（产物经信封转达）
+DEFAULT_ARTIFACT_HINT = '取回请用 get_artifact(name="...")'
+
 
 def clip(text: str, limit: int = PROFILE_TEXT_LIMIT) -> str:
     """按行截断而不是按字符：样例值常是 JSON，字符截断会切在半个对象中间"""
@@ -41,7 +48,7 @@ def clip(text: str, limit: int = PROFILE_TEXT_LIMIT) -> str:
             break
         kept.append(line)
         used += len(line) + 1
-    return "\n".join(kept) + "\n…（内容过长已截断，可用 run_analysis 精确取数）"
+    return "\n".join(kept) + "\n…（内容过长已截断，可用 run_code 精确取数）"
 
 
 def render_table_list(rows: list[dict[str, Any]], keyword: str | None, note: str = "") -> str:
@@ -128,7 +135,9 @@ def search_tables(keyword: str, limit: int) -> tuple[list[dict[str, Any]], str]:
     return ranked[:limit], "（整串无命中，已按 %s 拆分匹配）" % "、".join(terms)
 
 
-def render_run(result: dict[str, Any], *, artifact_hint: str = "取回请用 get_artifact(name=\"...\")") -> str:
+def render_run(
+    result: dict[str, Any], *, artifact_hint: str = DEFAULT_ARTIFACT_HINT
+) -> str:
     """把运行结果压成模型能读的文本：结论优先，原文其次，产物最后。
 
     artifact_hint 是产物取回方式的提示语：MCP server 有 get_artifact 工具，

@@ -1,7 +1,7 @@
-"""与传输无关的执行契约：MCP stdio 与未来的 HTTP 端点共用同一套函数。
+"""与传输无关的执行契约：stdio 与 streamable HTTP 两种 MCP 传输共用同一套函数。
 
-为什么单独一层：server.py 只是把这三个函数包成 MCP 工具（stdio JSON-RPC 帧），
-独立部署后 HTTP 端点要返回结构化 JSON，不能再让调用方去解析「给模型看的文本」。
+为什么单独一层：server.py 只是把这三个函数包成 MCP 工具，容器部署时同一份实现
+既要给外部 stdio 客户端，也要给 app 主进程（按 URL 连、取结构化结果）。
 run_analysis 因此同时给两份东西：
 - rendered：给模型看的文本，MCP 工具照旧只返回它（外部行为不变）；
 - result  ：原始 RunResult 的 JSON-safe 且已脱敏副本，调用方据此拼信封
@@ -41,15 +41,15 @@ __all__ = [
 # 产物文件多大以内直接把内容贴给模型（再大只给路径）
 INLINE_ARTIFACT_LIMIT = 200 * 1024
 
-DEFAULT_ARTIFACT_HINT = '取回请用 get_artifact(name="...")'
-
 logger = logging.getLogger("codereact")
 
 
 def register_db_secret() -> None:
     """把数据库密码登记进 masking 黑名单（回传文本/结构化结果里一律 ***）。
 
-    沙箱服务进程启动时登记一次即可；没配目标库不报错，describe/run 时会再给说明。
+    由传输入口（server.py）在启动时调用一次；本模块保持纯函数，import 不读 .env，
+    单测直接 import service 也不会被环境配置牵连。没配目标库不报错，
+    describe/run 时会再给说明。
     """
     try:
         from .config import get_database_config
@@ -57,9 +57,6 @@ def register_db_secret() -> None:
         get_database_config()
     except Exception:
         pass
-
-
-register_db_secret()
 
 
 def describe_dataset(table: str = "", keyword: str = "", limit: int = 20) -> str:
@@ -114,16 +111,15 @@ def run_analysis(
     timeout_s: int = 30,
     *,
     session_id: str | None = None,
-    artifact_hint: str = DEFAULT_ARTIFACT_HINT,
 ) -> dict[str, Any]:
     """执行一段分析代码，同时返回「给模型的文本」与「给信封的原始数据」。
 
-    MCP 工具取 rendered（行为不变）；未来的 HTTP 端点把整个 dict 作为 JSON 返回，
-    调用方的 on_run 钩子拿 result 生成信封，不解析文本、不丢 emit / 产物 / 错误。
+    MCP 工具取 rendered（行为不变）；调用方的 on_run 钩子拿 result 生成信封，
+    不解析文本、不丢 emit / 产物 / 错误。
     """
     result = run_code(code, timeout_s, session_id=session_id)
     return {
-        "rendered": render_run(result, artifact_hint=artifact_hint),
+        "rendered": render_run(result),
         "result": _redact(_json_safe(dict(result))),
     }
 

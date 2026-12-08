@@ -7,7 +7,7 @@
 - POST {base}/tools/search —— 按 query 返回结果列表（标题 / 短摘要 / 长摘要 / 正文 / 评分）
 - POST {base}/tools/fetch  —— 一次一个地址，返回页面标题与 Markdown 正文
 
-密钥走 backend/.env 的 DEEPSEEK_API_KEY（与对话用的是同一把 DeepSeek 开放平台 key）。
+密钥走 app/.env 的 DEEPSEEK_API_KEY（与对话用的是同一把 DeepSeek 开放平台 key）。
 留空即视为「没接搜索」—— chat_manager.load_tools() 会把搜索与正文读取两个工具
 整个跳过，不挂进模型图，而不是等模型调用时才报「未配置」，白烧一轮 token 和好几秒。
 """
@@ -18,11 +18,15 @@ import asyncio
 import json
 from collections.abc import Sequence
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 import httpx
 from pydantic import BaseModel, ConfigDict
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 始终相对本文件定位 app/.env：与 llm.py / app/config.py 同一个文件，不受启动目录影响
+_APP_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 
 # DeepSeek 开放平台地址（联网工具与对话的 OpenAI 兼容端点同源，都挂在 /v1 下）；
 # .env 里的 DEEPSEEK_SEARCH_BASE_URL 留空就用这个
@@ -42,7 +46,7 @@ class SearchSettings(BaseSettings):
     """
 
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=str(_APP_ENV_FILE),
         env_file_encoding="utf-8",
         extra="ignore",
     )

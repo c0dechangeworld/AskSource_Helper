@@ -13,7 +13,7 @@
 
 set -euo pipefail
 
-# 切到 backend 目录，保证 app / auth 包可导入、.env 可被读取
+# 切到 backend 目录，保证 app / auth 包可导入
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -35,6 +35,15 @@ warn() { printf "${C_WARN}[WARN]${C_RESET} %s\n"  "$*"; }
 err()  { printf "${C_ERR}[ERR]${C_RESET}  %s\n"  "$*" >&2; }
 a_info(){ printf "${C_INFO}[AUTH]${C_RESET} %s\n" "$*"; }
 m_info(){ printf "${C_INFO}[MAIN]${C_RESET} %s\n" "$*"; }
+
+# ---------- 配置检查（按服务分家） ----------
+# auth/.env、app/.env 各自被自己的 config 读取（绝对路径定位，与启动目录无关）；
+# codereact 沙箱是独立进程，读 codereact/.env，不由本脚本拉起。
+for svc in auth app; do
+  if [[ ! -f "$svc/.env" ]]; then
+    warn "未找到 $svc/.env（模板：$svc/.env.example），将使用代码内默认值"
+  fi
+done
 
 # ---------- 选择 Python 解释器（优先 backend/.venv） ----------
 if [[ -x ".venv/bin/python" ]]; then

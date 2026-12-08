@@ -24,8 +24,9 @@ from app.codeagent import (
     CODE_MODEL_CONTEXT_KEY,
     CODE_SESSION_CONTEXT_KEY,
     available as code_agent_available,
+    render_result,
+    run_task,
 )
-from app.codeagent.runner import render_result, run_task
 from app.graph.tools import ToolCategory, register_tool
 
 logger = logging.getLogger(__name__)
@@ -80,7 +81,7 @@ class AnalyzeDataTool(BaseTool):
 
     @classmethod
     def available(cls) -> bool:
-        """codereact 执行面没就绪（缺依赖或目标库没配）就不挂进图：调了只会拿回报错"""
+        """codereact MCP 端点连不上就不挂进图：调了只会拿回报错"""
         return code_agent_available()
 
     async def _arun(  # type: ignore[override]

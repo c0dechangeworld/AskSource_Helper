@@ -11,11 +11,12 @@ import asyncio
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables import RunnableConfig
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from app.codeagent import CODE_MODEL_CONTEXT_KEY
 from app.codeagent.runner import CodeAgentResult, render_result, run_task
-from app.codeagent.tools import CodeAgentHooks
+from app.codeagent.tools import CodeAgentHooks, CodeAgentOutput, ToolSpec, build_tools
 from codereact.sandbox import RunResult
 
 # ---------------------------------------------------------------- 测试桩
@@ -54,6 +55,34 @@ def _call(name: str, args: dict, call_id: str) -> AIMessage:
     )
 
 
+_RUN_SPEC = ToolSpec(
+    name="run_code",
+    description="在受限沙箱里执行 Python 代码，返回输出、结构化结果与产物。",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "description": "完整代码"},
+            "timeout_s": {"type": "integer", "default": 30},
+        },
+        "required": ["code"],
+    },
+    kind="run",
+)
+
+_DESCRIBE_SPEC = ToolSpec(
+    name="describe_dataset",
+    description="查看表清单或单表结构。",
+    input_schema={
+        "type": "object",
+        "properties": {
+            "table": {"type": "string", "default": ""},
+            "keyword": {"type": "string", "default": ""},
+        },
+    },
+    kind="describe",
+)
+
+
 class _FakeSandbox:
     """脚本化的沙箱：按调用次序回放 RunResult / describe 文本，并记录全部调用"""
 
@@ -64,21 +93,42 @@ class _FakeSandbox:
 
     def run_code(self, code: str, timeout_s: int):
         self.calls.append(("run_code", code, timeout_s))
-        return self.runs.pop(0) if self.runs else RunResult(ok=False, error="脚本耗尽")
+        result = self.runs.pop(0) if self.runs else RunResult(ok=False, error="脚本耗尽")
+        return CodeAgentOutput(result=result)
 
     def describe_dataset(self, table: str, keyword: str) -> str:
         self.calls.append(("describe_dataset", table, keyword))
         return self.describes.pop(0) if self.describes else "表清单……"
 
 
-def _hooks(sandbox: _FakeSandbox) -> CodeAgentHooks:
-    return CodeAgentHooks(run_code=sandbox.run_code, describe_dataset=sandbox.describe_dataset)
+def _hooks(sandbox: _FakeSandbox, rendered: str = "") -> CodeAgentHooks:
+    def _call(name: str, arguments: dict):
+        if name == _RUN_SPEC.name:
+            output = sandbox.run_code(arguments.get("code", ""), int(arguments.get("timeout_s") or 30))
+            return CodeAgentOutput(result=output.result, rendered=rendered)
+        return CodeAgentOutput(
+            rendered=sandbox.describe_dataset(
+                str(arguments.get("table") or ""), str(arguments.get("keyword") or "")
+            )
+        )
+
+    return CodeAgentHooks(
+        call=_call, tools=(_DESCRIBE_SPEC, _RUN_SPEC), run_tool=_RUN_SPEC.name
+    )
+
+
+def _patch_hooks(monkeypatch, sandbox: _FakeSandbox) -> None:
+    """把执行面换成脚本化沙箱：run_task 内部固定走 default_hooks，测试只从这里注入"""
+    import app.codeagent.runner as runner_module
+
+    hooks = _hooks(sandbox)
+    monkeypatch.setattr(runner_module, "default_hooks", lambda session_id=None: hooks)
 
 
 # ---------------------------------------------------------------- 修错闭环
 
 
-def test_fix_loop_feeds_error_back_and_collects_facts():
+def test_fix_loop_feeds_error_back_and_collects_facts(monkeypatch):
     """报错 → 收到错误 → 修复重跑 → 出结论；事实（数字/产物）进信封而不是靠模型复述"""
     sandbox = _FakeSandbox(
         runs=[
@@ -99,9 +149,8 @@ def test_fix_loop_feeds_error_back_and_collects_facts():
         ]
     )
 
-    result = asyncio.run(
-        run_task("算销售额", "口径：含税", "结论", model=model, hooks=_hooks(sandbox))
-    )
+    _patch_hooks(monkeypatch, sandbox)
+    result = asyncio.run(run_task("算销售额", "口径：含税", "结论", model=model))
 
     assert result.answer == "结论：6 月销售额 42 万。"
     assert result.stop_reason == "done" and not result.exhausted
@@ -118,7 +167,7 @@ def test_fix_loop_feeds_error_back_and_collects_facts():
     assert "代码执行 2 次（其中 1 次报错）" in envelope
 
 
-def test_run_budget_exhaustion_returns_partial_envelope():
+def test_run_budget_exhaustion_returns_partial_envelope(monkeypatch):
     """执行预算用尽且模型没收敛：如实标注预算耗尽，交回已完成部分而不是继续烧"""
     sandbox = _FakeSandbox(runs=[RunResult(ok=True, result={"step": 1}), RunResult(ok=True, result={"step": 2})])
     model = _ScriptedModel(
@@ -130,9 +179,8 @@ def test_run_budget_exhaustion_returns_partial_envelope():
         ]
     )
 
-    result = asyncio.run(
-        run_task("算", model=model, hooks=_hooks(sandbox), max_run_calls=2, max_turns=4)
-    )
+    _patch_hooks(monkeypatch, sandbox)
+    result = asyncio.run(run_task("算", model=model, max_run_calls=2, max_turns=4))
 
     assert result.exhausted and result.stop_reason == "run_budget"
     assert result.run_calls == 2 and result.answer == ""
@@ -147,7 +195,7 @@ def test_run_budget_exhaustion_returns_partial_envelope():
     assert "【结构化结果】" in envelope  # 已完成的结果仍交回
 
 
-def test_run_budget_hit_still_allows_final_answer():
+def test_run_budget_hit_still_allows_final_answer(monkeypatch):
     """预算用尽后允许模型基于已有结果收尾：信封按正常结论交付"""
     sandbox = _FakeSandbox(runs=[RunResult(ok=True, result={"n": 1})])
     model = _ScriptedModel(
@@ -158,36 +206,37 @@ def test_run_budget_hit_still_allows_final_answer():
         ]
     )
 
-    result = asyncio.run(
-        run_task("算", model=model, hooks=_hooks(sandbox), max_run_calls=1)
-    )
+    _patch_hooks(monkeypatch, sandbox)
+    result = asyncio.run(run_task("算", model=model, max_run_calls=1))
 
     assert result.stop_reason == "done" and not result.exhausted
     assert result.answer == "结论：n=1。"
     assert result.run_calls == 1
 
 
-def test_question_passthrough_marks_uncertainty():
+def test_question_passthrough_marks_uncertainty(monkeypatch):
     """语义不确定时子代理交回【待确认】问题，主 agent 据此追问而不是替用户猜"""
     model = _ScriptedModel(script=[AIMessage(content="【待确认】统计口径是含税还是不含税？")])
 
-    result = asyncio.run(run_task("算销售额", model=model, hooks=_hooks(_FakeSandbox(runs=[]))))
+    _patch_hooks(monkeypatch, _FakeSandbox(runs=[]))
+    result = asyncio.run(run_task("算销售额", model=model))
 
     assert result.stop_reason == "done"
     assert "【待确认】" in result.answer
     assert "【待确认】" in render_result(result)
 
 
-def test_model_error_is_recorded_not_raised():
+def test_model_error_is_recorded_not_raised(monkeypatch):
     model = _ScriptedModel(script=[RuntimeError("上游 500")])
 
-    result = asyncio.run(run_task("算", model=model, hooks=_hooks(_FakeSandbox(runs=[]))))
+    _patch_hooks(monkeypatch, _FakeSandbox(runs=[]))
+    result = asyncio.run(run_task("算", model=model))
 
     assert result.exhausted and result.stop_reason == "model_error"
     assert "上游 500" in result.last_error
 
 
-def test_describe_calls_are_counted():
+def test_helper_calls_are_counted(monkeypatch):
     sandbox = _FakeSandbox(runs=[], describes=["表 po_order……"])
     model = _ScriptedModel(
         script=[
@@ -196,18 +245,20 @@ def test_describe_calls_are_counted():
         ]
     )
 
-    result = asyncio.run(run_task("算", model=model, hooks=_hooks(sandbox)))
+    _patch_hooks(monkeypatch, sandbox)
+    result = asyncio.run(run_task("算", model=model))
 
-    assert result.describe_calls == 1
+    assert result.helper_calls == 1
+    assert result.run_calls == 0
     assert sandbox.calls == [("describe_dataset", "", "订单")]
-    assert "表结构查询 1 次" in render_result(result)
+    assert "辅助查询 1 次" in render_result(result)
 
 
 # ---------------------------------------------------------------- 信封渲染
 
 
 def test_render_result_redacts_registered_secrets():
-    from codereact import masking
+    from app.codeagent import masking
 
     masking.register_secret("TopSecret999")
     result = CodeAgentResult(
@@ -415,11 +466,7 @@ def test_run_task_passes_session_id_and_uses_remote_render(monkeypatch):
     def fake_default_hooks(session_id=None):
         captured["session_id"] = session_id
         sandbox = _FakeSandbox(runs=[RunResult(ok=True, result={"n": 1})])
-        return CodeAgentHooks(
-            run_code=sandbox.run_code,
-            describe_dataset=sandbox.describe_dataset,
-            render=lambda _r: "远端渲染文本",
-        )
+        return _hooks(sandbox, rendered="远端渲染文本")
 
     monkeypatch.setattr(runner_module, "default_hooks", fake_default_hooks)
     model = _ScriptedModel(
@@ -431,6 +478,52 @@ def test_run_task_passes_session_id_and_uses_remote_render(monkeypatch):
     assert result.run_calls == 1
     texts = [m.content for m in model.seen[-1] if isinstance(m, ToolMessage)]
     assert any("远端渲染文本" in t for t in texts)
+
+
+def test_run_task_traces_tool_calls_with_session_metadata(monkeypatch):
+    """工具调用要带观测配置：callbacks 原样透传，metadata 带会话与第几次执行"""
+    from langchain_core.tools import tool
+
+    import app.codeagent.runner as runner_module
+
+    seen: list[dict] = []
+
+    @tool
+    async def run_code(code: str, timeout_s: int = 30, config: RunnableConfig = None) -> str:
+        """执行代码"""
+        seen.append(dict(config or {}))
+        return "执行成功"
+
+    monkeypatch.setattr(runner_module, "build_tools", lambda hooks=None, on_run=None: [run_code])
+    # 工具面已经被替换，发现逻辑没必要真的连容器
+    monkeypatch.setattr(
+        runner_module,
+        "default_hooks",
+        lambda session_id=None: CodeAgentHooks(
+            call=lambda *a, **kw: CodeAgentOutput(), run_tool="run_code"
+        ),
+    )
+
+    from langchain_core.callbacks import BaseCallbackHandler
+
+    class _NoopHandler(BaseCallbackHandler):
+        pass
+
+    handler = _NoopHandler()
+    model = _ScriptedModel(
+        script=[_call("run_code", {"code": "print(1)"}, "c1"), AIMessage(content="完成")]
+    )
+
+    result = asyncio.run(run_task("目标", model=model, callbacks=[handler], session_id="42"))
+
+    assert result.run_calls == 1
+    config = seen[0]
+    callbacks = config["callbacks"]
+    assert handler in (callbacks.handlers if hasattr(callbacks, "handlers") else callbacks)
+    assert config["metadata"]["langfuse_session_id"] == "42"
+    assert config["metadata"]["langfuse_trace_name"] == "code_agent"
+    assert config["metadata"]["code_agent_tool"] == "run_code"
+    assert config["metadata"]["code_agent_attempt"] == 1
 
 
 def test_analyze_data_passes_session_id_through_to_download_link(monkeypatch):
@@ -469,48 +562,108 @@ def test_analyze_data_passes_session_id_through_to_download_link(monkeypatch):
     assert any("/artifacts/download?session_id=42&run_id=r1" in t for t in texts)
 
 
-def test_remote_hooks_post_structured_payload_and_keep_rendered(monkeypatch):
-    import json
-
-    import httpx
-
-    from app.codeagent import remote_hooks
+def test_mcp_hooks_discover_tools_and_call(monkeypatch):
+    """工具面来自 list_tools：调用方只按名字调，会话与鉴权走请求头"""
+    from app.codeagent import mcp_hooks
     from app.config import Settings
 
-    seen: dict = {}
+    seen: list[tuple] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen["path"] = request.url.path
-        seen["auth"] = request.headers.get("Authorization")
-        if request.content:
-            seen["body"] = json.loads(request.content)
-        if request.url.path == "/health":
-            return httpx.Response(200, json={"ok": True})
-        return httpx.Response(
-            200, json={"rendered": "远端文本", "result": {"ok": True, "run_id": "r1"}}
-        )
+    monkeypatch.setattr(mcp_hooks, "_discover", lambda cfg: (_DESCRIBE_SPEC, _RUN_SPEC))
 
-    cfg = Settings(
-        codereact_transport="remote",
-        codereact_url="http://sandbox:8765",
-        codereact_token="tk",
-        codereact_timeout_seconds=5.0,
+    def fake_invoke(settings, tool, arguments, *, read_timeout, session_id=""):
+        seen.append((tool, arguments, read_timeout, session_id))
+        if tool == "run_code":
+            return {"ok": True, "run_id": "r1"}, "MCP 渲染文本"
+        return None, "表清单……"
+
+    monkeypatch.setattr(mcp_hooks, "_invoke", fake_invoke)
+
+    cfg = Settings(codereact_mcp_url="http://sandbox:8765/mcp", codereact_token="tk")
+    hooks = mcp_hooks.build_mcp_hooks("42", cfg)
+
+    assert [spec.name for spec in hooks.tools] == ["describe_dataset", "run_code"]
+    assert hooks.run_tool == "run_code"
+
+    output = hooks.call("run_code", {"code": "print(1)", "timeout_s": 7})
+
+    assert output.result == {"ok": True, "run_id": "r1"}
+    assert output.rendered == "MCP 渲染文本"
+    assert seen[0][0] == "run_code"
+    assert seen[0][1] == {"code": "print(1)", "timeout_s": 7}
+    assert seen[0][2] >= 30
+    assert seen[0][3] == "42"
+
+    assert hooks.call("describe_dataset", {"table": "", "keyword": "订单"}).rendered == "表清单……"
+
+
+def test_mcp_hooks_reject_missing_structured_result(monkeypatch):
+    """run 类工具只回文本、没有 structuredContent 时按失败处理，不拿渲染文本去猜结果"""
+    from app.codeagent import mcp_hooks
+    from app.config import Settings
+
+    monkeypatch.setattr(mcp_hooks, "_discover", lambda cfg: (_RUN_SPEC,))
+    monkeypatch.setattr(mcp_hooks, "_invoke", lambda *a, **kw: (None, "只有文本"))
+
+    hooks = mcp_hooks.build_mcp_hooks("42", Settings(codereact_mcp_url="http://x/mcp"))
+    try:
+        hooks.call("run_code", {"code": "print(1)", "timeout_s": 5})
+    except RuntimeError as exc:
+        assert "未返回结构化运行结果" in str(exc)
+    else:  # pragma: no cover
+        raise AssertionError("缺 structuredContent 时必须报错")
+
+
+def test_build_tools_follows_discovered_schema():
+    """服务端加工具/改默认值不用改客户端；artifact 类按策略排除"""
+    extra = ToolSpec(
+        name="explain_plan",
+        description="解释执行计划",
+        input_schema={
+            "type": "object",
+            "properties": {"goal": {"type": "string", "description": "目标"}},
+            "required": ["goal"],
+        },
+        kind="describe",
     )
-    real_client = httpx.Client
+    artifact = ToolSpec(
+        name="get_artifact",
+        description="取产物",
+        input_schema={"type": "object", "properties": {}},
+        kind="artifact",
+    )
+    hooks = CodeAgentHooks(
+        call=lambda *a, **kw: CodeAgentOutput(rendered="ok"),
+        tools=(_DESCRIBE_SPEC, _RUN_SPEC, extra, artifact),
+        run_tool="run_code",
+    )
 
-    def fake_client(**kwargs):
-        kwargs["transport"] = httpx.MockTransport(handler)
-        return real_client(**kwargs)
+    tools = build_tools(hooks)
 
-    # 只注入 transport：真实的 _client 仍负责拼 base_url / timeout / Bearer 头
-    monkeypatch.setattr(remote_hooks.httpx, "Client", fake_client)
+    assert [t.name for t in tools] == ["describe_dataset", "run_code", "explain_plan"]
+    run = next(t for t in tools if t.name == "run_code")
+    assert set(run.args) == {"code", "timeout_s"}
+    assert run.args["timeout_s"]["default"] == 30
 
-    assert remote_hooks.health_check(cfg) is True
-    hooks = remote_hooks.build_remote_hooks("42", cfg)
-    result = hooks.run_code("print(1)", 7)
 
-    assert result == {"ok": True, "run_id": "r1"}
-    assert hooks.render(result) == "远端文本"
-    assert seen["path"] == "/run"
-    assert seen["auth"] == "Bearer tk"
-    assert seen["body"] == {"code": "print(1)", "timeout_s": 7, "session_id": "42"}
+def test_mcp_health_check_requires_endpoint_and_swallows_errors(monkeypatch):
+    from app.codeagent import mcp_hooks
+    from app.config import Settings
+
+    assert mcp_hooks.health_check(Settings(codereact_mcp_url="", codereact_token="tk")) is False
+    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="")) is False
+
+    called: dict = {}
+
+    def fake_probe(cfg):
+        called["url"] = cfg.codereact_mcp_url
+
+    monkeypatch.setattr(mcp_hooks, "_probe", fake_probe)
+    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="tk")) is True
+    assert called["url"] == "http://x/mcp"
+
+    def boom(cfg):
+        raise RuntimeError("连不上")
+
+    monkeypatch.setattr(mcp_hooks, "_probe", boom)
+    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="tk")) is False

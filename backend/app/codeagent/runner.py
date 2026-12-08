@@ -7,7 +7,8 @@
 循环是手写的而不是再套一层 create_agent：这里要的就是一个有界的机械循环 ——
 模型轮数、代码执行次数、墙钟预算必须精确可控；运行事实（emit 结果、产物、
 最后一次错误）由执行钩子直接记录进 CodeAgentResult，不依赖模型复述。
-修错纪律写在系统提示词（prompt.CODE_AGENT_SYSTEM_PROMPT）里。
+修错纪律写在静态提示词里（prompt.build_system_prompt）；【工具】段由服务端
+`list_tools` 的发现结果渲染，客户端不再维护第二份工具说明。
 """
 
 from __future__ import annotations
@@ -16,15 +17,15 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Sequence
+from typing import Any
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.runnables import RunnableConfig
 
-from codereact.masking import redact_text
-from codereact.rendering import clip, format_size
-
-from .prompt import CODE_AGENT_SYSTEM_PROMPT, build_brief
-from .tools import CodeAgentHooks, build_tools, default_hooks
+from .masking import redact_text
+from .prompt import build_brief, build_system_prompt
+from .rendering import clip, format_size
+from .tools import build_tools, default_hooks
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,7 @@ DEFAULT_DEADLINE_S = 240  # 整个任务的墙钟上限（秒）
 ENVELOPE_LIMIT = 8000     # 回给主 agent 的信封长度上限
 
 _RUN_BUDGET_MSG = (
-    "run_code 执行预算已用尽（最多 %d 次）。不要再调用 run_code，"
+    "%s 执行预算已用尽（最多 %d 次）。不要再调用 %s，"
     "请基于已完成的结果与错误信息直接给出最终回复。"
 )
 
@@ -54,8 +55,8 @@ class CodeAgentResult:
 
     answer: str = ""            # 模型最终回复（可能含【待确认】问题）
     turns: int = 0              # 模型调用轮数
-    run_calls: int = 0          # run_code 实际执行次数
-    describe_calls: int = 0     # describe_dataset 调用次数
+    run_calls: int = 0          # run 类工具（kind=run）实际执行次数
+    helper_calls: int = 0       # 其余辅助工具（表结构等）调用次数
     failed_runs: int = 0        # 其中报错的执行次数
     runs: list = field(default_factory=list)  # RunResult 原样留档
     exhausted: bool = False     # 预算耗尽 / 异常终止（结论可能不完整）
@@ -105,8 +106,8 @@ def render_result(result: CodeAgentResult, *, session_id: str | None = None) -> 
         result.run_calls,
         result.failed_runs,
     )
-    if result.describe_calls:
-        summary += "、表结构查询 %d 次" % result.describe_calls
+    if result.helper_calls:
+        summary += "、辅助查询 %d 次" % result.helper_calls
     summary += "，耗时 %.1fs" % (result.elapsed_ms / 1000.0)
     if result.exhausted:
         summary += "；%s，以下为已完成部分" % _STOP_LABELS.get(result.stop_reason, result.stop_reason)
@@ -152,14 +153,43 @@ def render_result(result: CodeAgentResult, *, session_id: str | None = None) -> 
     return clip(text, ENVELOPE_LIMIT)
 
 
+def _trace_config(callbacks: Any, session_id: str | None) -> RunnableConfig:
+    """子代理的模型/工具调用共用的 RunnableConfig（RunnableConfig 只用来做观测）。
+
+    callbacks 原样透传：它是主图 runtime.config 里的那份（可能是带 parent_run_id 的
+    manager）。重新按 list 建一个 manager 会丢掉父 run，Langfuse 里就挂不回
+    analyze_data 下面了。metadata 带上会话归属：万一父链断开、子 span 成了独立 trace，
+    仍能按会话/用户检索到这次代码代理。
+    """
+    config: RunnableConfig = {}
+    if callbacks:
+        config["callbacks"] = callbacks
+    metadata: dict[str, Any] = {"langfuse_trace_name": "code_agent"}
+    if session_id:
+        metadata["langfuse_session_id"] = str(session_id)
+    config["metadata"] = metadata
+    return config
+
+
+def _tool_config(run_config: RunnableConfig, name: str, attempt: int) -> RunnableConfig:
+    """在共用配置上补工具维度：span 名字已经是工具名，metadata 用于按次检索。"""
+    config: RunnableConfig = {
+        key: value for key, value in run_config.items() if key != "metadata"
+    }
+    metadata = dict(run_config.get("metadata") or {})
+    metadata["code_agent_tool"] = name
+    metadata["code_agent_attempt"] = attempt
+    config["metadata"] = metadata
+    return config
+
+
 async def run_task(
     goal: str,
     background: str = "",
     deliverable: str = "",
     *,
     model: Any,
-    callbacks: Sequence[Any] | None = None,
-    hooks: CodeAgentHooks | None = None,
+    callbacks: Any = None,
     session_id: str | None = None,
     max_turns: int = MAX_MODEL_TURNS,
     max_run_calls: int = MAX_RUN_CALLS,
@@ -168,8 +198,10 @@ async def run_task(
     """跑完一轮「生成 → 执行 → 报错修复」闭环，返回带全部运行事实的结果。
 
     model：驱动闭环的 chat 模型（由 analyze_data 工具从图上下文取本轮对话的模型）；
-    callbacks：透传给模型调用的观测回调（如 Langfuse），与主对话同一条 trace；
-    hooks：执行环境（默认按 transport 选 direct / remote），测试注入假实现；
+    callbacks：主图的观测回调（Langfuse），同时挂到子代理的模型调用与工具调用上，
+    这样「第几轮模型、调了几次 run_code、每次的代码与渲染结果」都在 trace 里；
+    执行面固定由 default_hooks(session_id) 装配（容器里的 codereact MCP），调用方
+    无从插手：单测要换执行面就 monkeypatch runner.default_hooks，不要往调用契约里加口子；
     session_id：透给执行面做产物会话隔离，并用于信封里的下载链接；
     max_turns / max_run_calls / deadline_s：三道预算，任一耗尽就停止并如实交回部分结果。
     本函数不抛异常路径上的业务错误（错误进 CodeAgentResult），但入参编程错误不在其列。
@@ -184,16 +216,16 @@ async def run_task(
             result.failed_runs += 1
             result.last_error = str(run.get("error") or "")[:2000]
 
-    tools = build_tools(hooks or default_hooks(session_id), on_run=record)
+    hooks = default_hooks(session_id)
+    run_tool = hooks.run_tool
+    tools = build_tools(hooks, on_run=record)
     by_name = {t.name: t for t in tools}
-    bound = model.bind_tools(list(tools))
+    bound = model.bind_tools(tools)
     messages: list[Any] = [
-        SystemMessage(content=CODE_AGENT_SYSTEM_PROMPT),
+        SystemMessage(content=build_system_prompt(hooks.tools)),
         HumanMessage(content=build_brief(goal, background, deliverable)),
     ]
-    invoke_kwargs: dict[str, Any] = {}
-    if callbacks:
-        invoke_kwargs["config"] = {"callbacks": list(callbacks)}
+    run_config = _trace_config(callbacks, session_id)
 
     run_budget_hit = False
     for _ in range(max_turns):
@@ -202,7 +234,7 @@ async def run_task(
             break
         result.turns += 1
         try:
-            ai = await bound.ainvoke(messages, **invoke_kwargs)
+            ai = await bound.ainvoke(messages, config=run_config)
         except Exception as exc:  # 上游抖动不该把异常裸抛给主 agent
             result.stop_reason = "model_error"
             result.last_error = "模型调用失败：%s" % exc
@@ -221,20 +253,28 @@ async def run_task(
             if entry is None:
                 messages.append(ToolMessage("未知工具 %s" % name, tool_call_id=call_id))
                 continue
-            if name == "run_code" and result.run_calls >= max_run_calls:
+            if run_tool and name == run_tool and result.run_calls >= max_run_calls:
                 run_budget_hit = True
-                messages.append(ToolMessage(_RUN_BUDGET_MSG % max_run_calls, tool_call_id=call_id))
+                messages.append(
+                    ToolMessage(
+                        _RUN_BUDGET_MSG % (run_tool, max_run_calls, run_tool),
+                        tool_call_id=call_id,
+                    )
+                )
                 continue
             if time.monotonic() > deadline:
                 result.stop_reason = "deadline"
                 messages.append(ToolMessage("任务超时，停止执行。", tool_call_id=call_id))
                 break
-            if name == "run_code":
+            if run_tool and name == run_tool:
                 result.run_calls += 1
-            elif name == "describe_dataset":
-                result.describe_calls += 1
+                attempt = result.run_calls
+            else:
+                result.helper_calls += 1
+                attempt = result.helper_calls
             try:
-                output = await entry.ainvoke(args)
+                # 带配置调用：工具 span 才进得去 trace，且 output 里就是渲染后的运行事实
+                output = await entry.ainvoke(args, config=_tool_config(run_config, name, attempt))
             except Exception as exc:  # 工具层已兜底，这里再兜一层防假实现/环境异常
                 output = "执行出错：%s" % exc
             messages.append(ToolMessage(str(output), tool_call_id=call_id))

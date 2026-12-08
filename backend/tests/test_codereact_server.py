@@ -114,56 +114,145 @@ def test_service_result_is_json_safe_and_redacted(monkeypatch):
     assert isinstance(payload["result"]["not_a_number"], str)
 
 
-def test_server_run_analysis_still_returns_text(monkeypatch):
-    monkeypatch.setattr(
-        service,
-        "run_analysis",
-        lambda code, timeout_s, **kwargs: {"rendered": "RENDERED", "result": {}},
-    )
-    assert server.run_analysis("x") == "RENDERED"
-
-
-# ---------------------------------------------------------------- 独立部署 HTTP 契约
-
-
-def test_http_dispatch_requires_token(monkeypatch):
-    from codereact import http_server
-
-    monkeypatch.setenv("CODEREACT_HTTP_TOKEN", "s3cret")
-    status, body = http_server.dispatch("GET", "/health", {}, "wrong")
-    assert status == 401 and "未授权" in body["error"]
-    assert http_server.dispatch("GET", "/health", {}, "s3cret")[1]["ok"] is True
-
-
-def test_http_dispatch_run_returns_structured_payload(monkeypatch):
-    from codereact import http_server
-
-    monkeypatch.setenv("CODEREACT_HTTP_TOKEN", "s3cret")
+def test_server_run_code_separates_text_and_structured_result(monkeypatch):
+    """MCP 结果同时给两份：content 给模型看，structuredContent 给信封取原始事实"""
     seen = {}
 
     def fake_run_analysis(code, timeout_s, **kwargs):
         seen.update(code=code, timeout_s=timeout_s, **kwargs)
-        return {"rendered": "执行成功", "result": {"ok": True, "run_id": "r1"}}
+        return {"rendered": "RENDERED", "result": {"ok": True, "run_id": "r1"}}
 
-    monkeypatch.setattr(http_server.service, "run_analysis", fake_run_analysis)
+    monkeypatch.setattr(service, "run_analysis", fake_run_analysis)
 
-    status, body = http_server.dispatch(
-        "POST", "/run", {"code": "print(1)", "timeout_s": 7, "session_id": "s1"}, "s3cret"
-    )
-    assert status == 200
-    assert body == {"rendered": "执行成功", "result": {"ok": True, "run_id": "r1"}}
+    token = server._SESSION_ID.set("s1")
+    try:
+        out = server.run_code("print(1)", 7)
+    finally:
+        server._SESSION_ID.reset(token)
+
+    assert [block.text for block in out.content] == ["RENDERED"]
+    assert out.structured_content == {"ok": True, "run_id": "r1"}
+    assert out.is_error is False
     assert seen == {"code": "print(1)", "timeout_s": 7, "session_id": "s1"}
 
 
-def test_http_dispatch_never_leaks_exception(monkeypatch):
-    from codereact import http_server
+def test_server_get_artifact_reads_session_from_context(monkeypatch):
+    seen = {}
 
-    monkeypatch.setenv("CODEREACT_HTTP_TOKEN", "s3cret")
+    def fake_get_artifact(name, include_history, **kwargs):
+        seen.update(name=name, include_history=include_history, **kwargs)
+        return "产物清单"
 
-    def boom(*args, **kwargs):
-        raise RuntimeError("目标库不可达")
+    monkeypatch.setattr(service, "get_artifact", fake_get_artifact)
 
-    monkeypatch.setattr(http_server.service, "run_analysis", boom)
-    status, body = http_server.dispatch("POST", "/run", {"code": "x"}, "s3cret")
-    assert status == 200 and "目标库不可达" in body["error"]
-    assert http_server.dispatch("POST", "/nope", {}, "s3cret")[0] == 404
+    token = server._SESSION_ID.set("s1")
+    try:
+        assert server.get_artifact("a.csv", True) == "产物清单"
+    finally:
+        server._SESSION_ID.reset(token)
+
+    assert seen == {"name": "a.csv", "include_history": True, "session_id": "s1"}
+
+
+def test_mcp_tool_meta_marks_kinds():
+    """meta 是客户端做策略的唯一依据：run / describe / artifact"""
+    import asyncio
+
+    tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
+
+    assert tools["run_code"].meta["codereact/kind"] == "run"
+    assert tools["describe_dataset"].meta["codereact/kind"] == "describe"
+    assert tools["get_artifact"].meta["codereact/kind"] == "artifact"
+    # 会话是传输上下文，不该出现在模型可见的参数里
+    assert "session_id" not in tools["run_code"].input_schema["properties"]
+
+
+def test_mcp_client_receives_text_and_structured_content(monkeypatch):
+    """用 mcp 的 in-process 客户端跑一遍真实工具注册与结果封包，钉住线上契约"""
+    import asyncio
+
+    from mcp import Client
+
+    monkeypatch.setattr(
+        service,
+        "run_analysis",
+        lambda code, timeout_s, **kwargs: {"rendered": "R", "result": {"ok": True, "n": 1}},
+    )
+
+    async def call():
+        async with Client(server.mcp) as client:
+            return await client.call_tool("run_code", {"code": "x", "timeout_s": 1})
+
+    result = asyncio.run(call())
+
+    assert result.is_error is False
+    assert [block.text for block in result.content] == ["R"]
+    assert result.structured_content == {"ok": True, "n": 1}
+
+
+def test_streamable_http_requires_bearer_and_serves_structured_result(monkeypatch):
+    """容器部署路径：/mcp 过 Bearer 鉴权，工具结果经 HTTP 传输后仍带 structuredContent"""
+    import asyncio
+
+    import httpx2
+    from mcp import Client
+    from mcp.client.streamable_http import streamable_http_client
+
+    seen: dict = {}
+
+    def fake_run_analysis(code, timeout_s, **kwargs):
+        seen.update(code=code, timeout_s=timeout_s, **kwargs)
+        return {"rendered": "R", "result": {"ok": True, "n": 1}}
+
+    monkeypatch.setattr(service, "run_analysis", fake_run_analysis)
+
+    async def call(header: str):
+        inner = server.mcp.streamable_http_app(stateless_http=True, host="0.0.0.0")
+        app = server._BearerAuthApp(inner, "s3cret")
+        headers = {"Authorization": header, "X-CodeReAct-Session": "s1"} if header else {}
+        async with inner.router.lifespan_context(inner):
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app),
+                base_url="http://127.0.0.1",
+                headers=headers,
+            ) as http_client:
+                health = await http_client.get("/health")
+                transport = streamable_http_client("http://127.0.0.1/mcp", http_client=http_client)
+                async with Client(transport, read_timeout_seconds=10) as client:
+                    listed = {tool.name: tool for tool in (await client.list_tools()).tools}
+                    result = await client.call_tool("run_code", {"code": "x", "timeout_s": 1})
+        return health.status_code, result, listed
+
+    status, result, listed = asyncio.run(call("Bearer s3cret"))
+    assert status == 200
+    assert [b.text for b in result.content] == ["R"]
+    assert result.structured_content == {"ok": True, "n": 1}
+    # 会话标识经传输头进了 ContextVar，工具执行时读到同一个值
+    assert seen["session_id"] == "s1"
+    # meta 与 schema 都过得了线上传输：客户端据此做策略，不靠本地写死
+    assert listed["run_code"].meta["codereact/kind"] == "run"
+    assert listed["get_artifact"].meta["codereact/kind"] == "artifact"
+    assert "session_id" not in listed["run_code"].input_schema["properties"]
+
+    async def unauthenticated():
+        inner = server.mcp.streamable_http_app(stateless_http=True, host="0.0.0.0")
+        app = server._BearerAuthApp(inner, "s3cret")
+        async with inner.router.lifespan_context(inner):
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1"
+            ) as http_client:
+                return await http_client.get("/health")
+
+    assert asyncio.run(unauthenticated()).status_code == 401
+
+
+# ---------------------------------------------------------------- 容器部署的鉴权
+
+
+def test_bearer_token_check():
+    assert server._token_ok("Bearer s3cret", "s3cret") is True
+    assert server._token_ok("bearer s3cret", "s3cret") is True
+    assert server._token_ok("Bearer wrong", "s3cret") is False
+    assert server._token_ok("", "s3cret") is False
+    assert server._token_ok("Bearer s3cret", "") is False
+

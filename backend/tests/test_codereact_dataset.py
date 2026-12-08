@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import pytest
 
 from codereact import dataset
+from codereact.config import DatabaseConfig
 from codereact.sqlguard import ReadOnlyError
 
 
@@ -63,6 +64,12 @@ def _install(monkeypatch, router):
         yield conn
 
     monkeypatch.setattr(dataset, "connect", fake_connect)
+    # 连库配置也用假的：单测不该依赖 codereact/.env 是否存在（那是本地/部署侧的配置）
+    monkeypatch.setattr(
+        dataset,
+        "get_database_config",
+        lambda: DatabaseConfig(host="127.0.0.1", port=3306, user="u", password="p", database="wms"),
+    )
     return conn
 
 

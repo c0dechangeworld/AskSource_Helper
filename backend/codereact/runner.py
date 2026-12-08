@@ -350,6 +350,12 @@ def _warm_config_and_scrub_env() -> None:
 
 
 def main() -> int:
+    # 子进程通常由 sandbox 带着环境变量拉起；直接 `python -m codereact.runner` 调试时
+    # 从 codereact/.env 补齐（已存在的变量不覆盖）。
+    from .config import load_env
+
+    load_env()
+
     payload = json.loads(sys.stdin.read() or "{}")
     code = str(payload.get("code") or "")
     artifact_dir = Path(str(payload.get("artifact_dir") or "."))

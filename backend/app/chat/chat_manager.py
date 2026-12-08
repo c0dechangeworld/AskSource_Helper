@@ -266,7 +266,7 @@ def _build_langfuse_handler() -> Any:
     """按 LANGFUSE_* 配置构建一次 callback handler；未配置或未装 SDK 时返回 None。
 
     为什么不能只靠环境变量：SDK 的 get_client() 只读真正的进程环境变量，而本项目的
-    配置来自 pydantic 读取的 backend/.env —— 两者不通。所以这里显式用 LangfuseSettings
+    配置来自 pydantic 读取的 app/.env —— 两者不通。所以这里显式用 LangfuseSettings
     的值构造 Langfuse 实例完成注册，CallbackHandler(public_key=...) 才能取到带凭据的客户端。
 
     进程级单例：callback 内部维护 run 状态并持有后台导出线程，逐请求新建会重复建连。

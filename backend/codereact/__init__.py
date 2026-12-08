@@ -15,9 +15,8 @@
 - dataset.py  同步只读取数（表清单 / 表结构 / 执行查询）
 - sandbox.py  子进程执行、超时、输出上限、产物目录
 - runner.py   子进程入口（被 sandbox.spawn 拉起，不直接被外部调用）
-- service.py  与传输无关的执行契约（rendered 文本 + 结构化 RunResult），MCP / HTTP 共用
-- server.py   MCP server（stdio），入口脚本 codereact-mcp
-- http_server.py  独立部署时的 HTTP JSON 服务，入口脚本 codereact-http
+- service.py  与传输无关的执行契约（rendered 文本 + 结构化 RunResult）
+- server.py   MCP server（stdio / streamable HTTP），入口脚本 codereact-mcp
 """
 
 from __future__ import annotations

@@ -24,6 +24,9 @@ dependencies = [
     # Excel 导出（app/excel_export.py）：只用来写 xlsx，不引 pandas/numpy
     "openpyxl>=3.1",
     "httpx>=0.27",
+    # CodeReAct 执行面走 MCP（streamable HTTP）：主进程只需要客户端，
+    # 沙箱容器里的 server 与客户端共用同一份 SDK。
+    "mcp>=2.3",
     "pymilvus>=2.5",
     # LLM 观测：Langfuse 的 LangChain callback（未配置密钥时完全不生效）。
     # 需要 v5：CallbackHandler 位于 langfuse.langchain，且要求 langchain-core>=1
@@ -37,10 +40,8 @@ dev = [
     "pytest-cov>=4.0",
 ]
 # CodeReAct 沙箱（codereact/）：故意独立成组，后端主依赖不引 pandas/numpy。
-# remote 部署只给沙箱容器装这一组：pip install ".[codereact]"；
-# 本地 direct（默认）主进程也要 pymysql，同样装这一组即可。
+# 沙箱容器装这一组：pip install ".[codereact]"（mcp 来自主依赖，客户端/服务端共用）。
 codereact = [
-    "mcp>=1.2",
     "pandas>=2.0",
     "openpyxl>=3.1",
     "pymysql>=1.1",
@@ -48,11 +49,10 @@ codereact = [
     "matplotlib>=3.8",
 ]
 
-# MCP server 的入口点：client 配置里写 command = "codereact-mcp" 即可，
-# 不依赖 `python -m`（后者在独立 venv 部署时容易找错解释器）。
+# MCP server 的入口点：容器里用 streamable HTTP（CODEREACT_MCP_TRANSPORT），
+# 外部客户端以 stdio 拉起时配 command = "codereact-mcp" 即可。
 [project.scripts]
 codereact-mcp = "codereact.server:main"
-codereact-http = "codereact.http_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

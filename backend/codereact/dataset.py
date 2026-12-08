@@ -145,14 +145,14 @@ def _table_comment(conn: Any, table: str) -> str:
     return str((row or {}).get("c") or "")
 
 
-def describe_table(table: str, sample_rows: int = SAMPLE_ROWS) -> dict[str, Any]:
+def describe_table(table: str) -> dict[str, Any]:
     """单表结构 + 精确行数 + 脱敏样例行。
 
     样例行必须脱敏：它会原样回到模型上下文（见 masking.py 的说明），
     与 app 侧 Table Profile 的口径保持一致。
     """
     name = _require_table(table)
-    take = max(0, min(int(sample_rows), 10))
+    take = SAMPLE_ROWS
     with connect() as conn:
         columns = _columns(conn, name)
         comment = _table_comment(conn, name)

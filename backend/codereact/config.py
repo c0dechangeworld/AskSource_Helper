@@ -1,14 +1,19 @@
-"""目标库连接配置：只读环境变量与 backend/.env，**不 import app.***
+"""目标库与沙箱运行配置：只读环境变量与 **codereact 自己的 .env**，不 import app.*
 
 为什么不复用 app.texttosql.config.get_target_url：
 那边的实现依赖 app.config（pydantic-settings）。一旦这里 import app，沙箱侧就与后端
-的配置结构绑死，后端重构会连带把 CodeReAct 拖坏。这里自己读一遍 .env 的成本只有
-十几行，换来的是「后端改了也不会波及沙箱」。
+的配置结构绑死，后端重构会连带把 CodeReAct 拖坏。
 
-优先级：
-1. CODEREACT_DATABASE_URL（完整连接串，独立部署时用）
-2. TEXTTOSQL_DATABASE_URL（与 app 的 TextToSQL 共用同一套只读账号时用）
-3. backend/.env 里的 APP_DATABASE_URL，只把库名换成 CODEREACT_DB（默认 wms）
+为什么要有自己的 .env，而不是蹭主服务的 app/.env：
+沙箱是独立容器，配置项（只读库、产物目录、token、监听地址）和 app 完全不是一套；
+跟 app 共用一个文件，既会把 app 的模型密钥带进跑用户代码的进程，也让「改沙箱配置」
+必须动主服务的文件。所以这里只认 `<backend>/codereact/.env`，容器里用环境变量注入。
+
+优先级（进程环境 > 文件）：
+1. 真实进程环境变量（容器 / systemd 注入，`load_env` 不覆盖已有的）
+2. codereact/.env（可用 CODEREACT_ENV_FILE 指到别处）
+3. 库连接串在文件里按 CODEREACT_DATABASE_URL -> TEXTTOSQL_DATABASE_URL -> APP_DATABASE_URL
+   的顺序取；用 APP_DATABASE_URL 时库名换成 CODEREACT_DB（默认 wms）
 """
 
 from __future__ import annotations
@@ -26,7 +31,8 @@ DEFAULT_DATABASE = "wms"
 
 # 后端根目录（本文件在 <backend>/codereact/config.py）
 _BACKEND_ROOT = Path(__file__).resolve().parent.parent
-_ENV_FILE = _BACKEND_ROOT / ".env"
+# codereact 自己的配置文件；容器里可指向挂载进来的路径
+_ENV_FILE = Path(os.getenv("CODEREACT_ENV_FILE", "").strip() or (_BACKEND_ROOT / "codereact" / ".env"))
 
 
 @dataclass(frozen=True)
@@ -68,6 +74,34 @@ def _read_env_file(path: Path) -> dict[str, str]:
     return values
 
 
+def load_env(path: Path | None = None, *, override: bool = False) -> dict[str, str]:
+    """把 codereact 自己的 .env 读进进程环境。
+
+    只做「补齐」：已经存在的真实环境变量不覆盖（容器 / systemd 注入的优先级最高）。
+    入口（server.main / runner.main）显式调用；不在 import 时自动执行 ——
+    app 进程也会 import 这个包的部分模块，不该因为一次 import 就把沙箱凭据灌进环境。
+
+    override=True 只给测试与热重载用。
+    """
+    values = _read_env_file(path or _ENV_FILE)
+    for key, value in values.items():
+        if override or key not in os.environ:
+            os.environ[key] = value
+    return values
+
+
+def _setting(key: str) -> str:
+    """取一个配置项：进程环境优先，其次 codereact/.env（与 load_env 的优先级一致）。
+
+    直接回退读文件，而不是只认 os.environ：配置解析不该依赖「入口先调用过 load_env」
+    这个时序 —— 单测、脚本里直接调 get_database_config() 也要拿到同一份配置。
+    """
+    value = (os.environ.get(key) or "").strip()
+    if value:
+        return value
+    return (_read_env_file(_ENV_FILE).get(key) or "").strip()
+
+
 def _from_url(raw: str, default_database: str) -> DatabaseConfig:
     """把 SQLAlchemy/pymysql 风格的连接串拆成字段（驱动名不参与，这里只用 pymysql）"""
     parsed = urlparse(raw)
@@ -107,26 +141,23 @@ def get_database_config() -> DatabaseConfig:
 
 @lru_cache(maxsize=1)
 def _cached_database_config() -> DatabaseConfig:
-    explicit = os.getenv("CODEREACT_DATABASE_URL", "").strip()
+    explicit = _setting("CODEREACT_DATABASE_URL")
     if explicit:
         config = _from_url(explicit, DEFAULT_DATABASE)
         return _register_password(config)
 
-    shared = os.getenv("TEXTTOSQL_DATABASE_URL", "").strip()
+    shared = _setting("TEXTTOSQL_DATABASE_URL")
     if shared:
         return _register_password(_from_url(shared, DEFAULT_DATABASE))
 
-    env_values = _read_env_file(_ENV_FILE)
-    app_url = (
-        os.getenv("APP_DATABASE_URL", "").strip()
-        or env_values.get("APP_DATABASE_URL", "").strip()
-    )
+    app_url = _setting("APP_DATABASE_URL")
     if not app_url:
         raise ValueError(
-            "没有可用的目标库连接：请设置 CODEREACT_DATABASE_URL，"
-            "或在 backend/.env 里配置 APP_DATABASE_URL"
+            "没有可用的目标库连接：请在 %s 里设置 CODEREACT_DATABASE_URL"
+            "（或 TEXTTOSQL_DATABASE_URL / APP_DATABASE_URL），"
+            "也可以直接用环境变量注入" % _ENV_FILE
         )
-    database = os.getenv("CODEREACT_DB", "").strip() or DEFAULT_DATABASE
+    database = _setting("CODEREACT_DB") or DEFAULT_DATABASE
     base = _from_url(app_url, database)
     return _register_password(
         DatabaseConfig(
@@ -153,7 +184,7 @@ def reset_config_cache() -> None:
 
 def get_artifact_dir() -> Path:
     """代码产物目录；每次运行在其下建一个 run-<id> 子目录"""
-    raw = os.getenv("CODEREACT_ARTIFACT_DIR", "").strip()
+    raw = _setting("CODEREACT_ARTIFACT_DIR")
     path = Path(raw).expanduser() if raw else _BACKEND_ROOT / "var" / "codereact"
     path.mkdir(parents=True, exist_ok=True)
     return path
@@ -164,5 +195,6 @@ __all__ = [
     "DEFAULT_DATABASE",
     "get_database_config",
     "get_artifact_dir",
+    "load_env",
     "reset_config_cache",
 ]

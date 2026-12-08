@@ -28,7 +28,8 @@ htmlcov/
 .idea/
 .vscode/
 
-# 环境变量与本地密钥（保留 .env.example 模板）
+# 环境变量与本地密钥：各微服务各一份（app/.env、auth/.env、codereact/.env），
+# 模板（.env.example）要提交，真实 .env 一律忽略
 .env
 .env.*
 !.env.example

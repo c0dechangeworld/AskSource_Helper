@@ -127,7 +127,6 @@ def run_code(
     code: str,
     timeout_s: int = 30,
     *,
-    memory_bytes: int = DEFAULT_MEMORY_BYTES,
     session_id: str | None = None,
 ) -> RunResult:
     """执行一段代码并收集结果；任何失败都变成结果里的字段，绝不抛异常。
@@ -157,12 +156,13 @@ def run_code(
     # 登记目录名而不是 run_id：_run_dirs 拿它拼路径，两者必须同一个口径
     _register_session_run(artifact_dir.name, session_id)
 
-    payload = json.dumps({"code": code, "run_id": run_id, "artifact_dir": str(artifact_dir)})
+    # run_id 只由父进程持有：子进程只需要代码与产物目录，回传结果里也不带它
+    payload = json.dumps({"code": code, "artifact_dir": str(artifact_dir)})
     command = [sys.executable, "-m", "codereact.runner"]
     started = time.perf_counter()
 
     def _preexec() -> None:  # 在子进程 fork 之后、exec 之前执行
-        _apply_limits(timeout + 5, memory_bytes)
+        _apply_limits(timeout + 5, DEFAULT_MEMORY_BYTES)
 
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_file:
 
@@ -274,7 +274,7 @@ def _load_result(artifact_dir: Path, stdout: str) -> dict[str, Any]:
 
 
 # 本进程内创建过的 run 目录名，新的在后。分两组：
-# - _SESSION_RUNS：不传 session_id 的调用（MCP stdio / 本机直连），沿用原来
+# - _SESSION_RUNS：不传 session_id 的调用（stdio 外部客户端），沿用原来
 #   「一个进程 = 一个会话」的语义，既有测试也靠这个变量模拟换会话；
 # - _SESSION_RUNS_BY_ID：远端服务按 session_id 分组，一个进程服务多个用户时
 #   各会话只看得到自己创建的产物，不会串到别的对话。
@@ -346,8 +346,8 @@ def list_artifacts(
 
     默认只看本会话创建的 run：产物目录是全局共享目录，默认全量列出等于把
     上一个会话（可能是别的用户）的文件暴露给现在的模型。
-    session_id 不传时是「本进程单会话」（MCP stdio / 本机直连）；远端服务必须传，
-    否则所有用户会话会共用同一份清单。
+    session_id 不传时是「本进程单会话」（stdio 外部客户端）；容器里的 HTTP 服务
+    必须由调用方传，否则所有用户会话会共用同一份清单。
     """
     items: list[dict[str, Any]] = []
     for run_dir in _run_dirs(all_runs, session_id):

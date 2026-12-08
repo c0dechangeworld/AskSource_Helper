@@ -101,6 +101,62 @@ def test_registered_secret_is_redacted_everywhere():
     assert "138****1111" in out
 
 
+# ---------------------------------------------------------------- 信封渲染对照
+# app 主进程不再 import codereact 包（沙箱走 MCP），rendering / masking 是逐字副本。
+# 下面把两边的输出钉在一起：改一边忘另一边，信封与子代理看到的文本就会分叉。
+
+
+def test_app_text_masking_matches_sandbox():
+    from app.codeagent import masking as app_masking
+
+    for secret in ("ParitySecret42", "short"):
+        masking.register_secret(secret)
+        app_masking.register_secret(secret)
+
+    texts = [
+        "pwd=ParitySecret42 keep short and 13800001111",
+        "长数字 1234567890123456 与手机 19912345678",
+        "普通文本，无敏感内容",
+    ]
+    for text in texts:
+        assert app_masking.redact_text(text) == masking.redact_text(text), text
+
+
+def test_app_clip_and_size_formatting_match_sandbox():
+    from app.codeagent import rendering as app_rendering
+
+    text = "\n".join("第 %d 行数据 value=%d" % (i, i) for i in range(400))
+    for limit in (10, 100, 6000, 20000):
+        assert app_rendering.clip(text, limit) == rendering.clip(text, limit), limit
+    for size in (0, 1023, 1024, 2048, 3 * 1024 * 1024 + 7):
+        assert app_rendering.format_size(size) == rendering.format_size(size), size
+
+
+RUN_TEXT_CASES = [
+    {
+        "ok": True,
+        "stdout": "ok",
+        "result": {"n": 1},
+        "sql_calls": 2,
+        "duration_ms": 1234,
+        "artifacts": [{"name": "a.csv", "size_bytes": 2048}],
+    },
+    {"ok": False, "error": "NameError: x", "sql_calls": 0, "duration_ms": 30},
+    {"ok": False, "stderr": "boom", "sql_calls": 1, "duration_ms": 5},
+    {"ok": True},
+]
+
+
+def test_app_render_run_matches_sandbox():
+    from app.codeagent import rendering as app_rendering
+
+    for raw in RUN_TEXT_CASES:
+        assert app_rendering.render_run(raw) == rendering.render_run(raw), raw
+        assert app_rendering.render_run(raw, artifact_hint="hint") == rendering.render_run(
+            raw, artifact_hint="hint"
+        ), raw
+
+
 # ---------------------------------------------------------------- Excel 写盘对照
 
 

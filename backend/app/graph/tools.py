@@ -14,8 +14,8 @@
   新增工具只需加一个被装饰的类，不改任何注册逻辑（开闭原则）。
 - 「自动挂载」由 enabled_by_default 与 dangerous 共同决定（见 ToolSpec.auto_mount）：
   get_tools() 不点名时只回未标危险的项，于是有副作用的工具必须被显式请求才会进图。
-- requires_env / needs_root 只做声明式诊断（unmet_requirements）：本项目没有任何
-  load_dotenv，backend/.env 的键不会进 os.environ，所以不能拿它们当挂载开关。
+- requires_env / needs_root 只做声明式诊断（unmet_requirements）：pydantic-settings
+  只把 app/.env 读进配置对象、不写 os.environ，所以不能拿它们当挂载开关。
 """
 
 import os
@@ -320,7 +320,7 @@ def tool_is_available(tool: Any) -> bool:
 def unmet_requirements(name: str) -> list[str]:
     """把声明式前置条件（requires_env / needs_root）翻译成「还缺什么」，供提示与排查。
 
-    只用于人工诊断，不是挂载开关：本项目没有 load_dotenv，backend/.env 里的键不会进
+    只用于人工诊断，不是挂载开关：pydantic-settings 只把 app/.env 读进配置对象、不写
     os.environ，所以只写在 .env 里的密钥也会被这里报成缺失。真正决定要不要挂进图的是
     tool_is_available() —— 由工具自己读它自己的 Settings 对象（见 app/settings/）。
     """

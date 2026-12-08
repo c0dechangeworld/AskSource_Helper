@@ -107,7 +107,7 @@ class LangfuseSettings(BaseSettings):
     """Langfuse 观测开关：三项全空 = 完全关闭（默认）。"""
 
     model_config = SettingsConfigDict(
-        env_file=str(_BACKEND_ENV_FILE),  # 与 app/config.py 同款：相对本文件定位 backend/.env
+        env_file=str(_APP_ENV_FILE),  # 与 app/config.py 同款：相对本文件定位 app/.env
         env_file_encoding="utf-8",
         env_prefix="LANGFUSE_",
         extra="ignore",
@@ -130,7 +130,7 @@ def get_langfuse_settings() -> LangfuseSettings:
     return LangfuseSettings()
 ```
 
-`backend/.env` 里加：
+`backend/app/.env` 里加：
 
 ```ini
 LANGFUSE_PUBLIC_KEY=pk-lf-...
@@ -141,7 +141,7 @@ LANGFUSE_BASE_URL=http://127.0.0.1:3100
 ### 4.3 注入 callback
 
 关键一点：**不能指望 SDK 的 `get_client()` 自动读环境变量**。本项目没有 `load_dotenv`，
-`backend/.env` 的键不会进 `os.environ`（见 `backend/app/graph/tools.py:17`），而 SDK 只认
+`backend/app/.env` 的键不会进 `os.environ`（见 `backend/app/graph/tools.py:17`），而 SDK 只认
 真正的进程环境变量。所以必须用 `LangfuseSettings` 取到的值显式构造客户端完成注册：
 
 ```python
@@ -291,7 +291,7 @@ ClickHouse 数据量大，可接受丢失时只备份 Postgres；对象存储里
 |---|---|---|
 | 7.3 服务器 `.env` | `NEXTAUTH_URL` | `https://<你的域名>` |
 | 7.6 Nginx 配置 | `server_name` | `<你的域名>`（不带协议） |
-| 7.8 本机 `backend/.env:18` | `LANGFUSE_BASE_URL` | `https://<你的域名>` |
+| 7.8 本机 `backend/app/.env` | `LANGFUSE_BASE_URL` | `https://<你的域名>` |
 
 域名从哪来：在任一域名商买一个（阿里云、腾讯云、Cloudflare 均可），在 DNS 里加一条
 A 记录指向服务器公网 IP，等几分钟后 `dig +short <你的域名>` 返回该 IP 即可。
@@ -405,11 +405,11 @@ ssh root@<server> 'ls -la /opt/langfuse'
 | 文件 | 用途 | 里面有没有 `SALT` 等 7 个口令 |
 |---|---|---|
 | `deploy/langfuse/.env.example` | **本节要用的**，Langfuse 自己的配置 | 有 |
-| `backend/.env.example` | 业务后端（模型、数据库、搜索） | 没有，全是 `DEEPSEEK__BASE_URL` 之类 |
+| `backend/app/.env.example` | 业务后端（模型、数据库、搜索） | 没有，全是 `DEEPSEEK__BASE_URL` 之类 |
 | `backend/auth/.env.example` | 鉴权微服务（`JWT_SECRET_KEY` 等） | 没有 |
 
 在服务器上执行的所有命令，目录都是 `/opt/langfuse`（7.2 刚同步过去的那份），
-**不要**改 `backend/.env`。路径不对时 `grep` 找不见那些键，就会出现“`.env.example` 里
+**不要**改 `backend/app/.env`。路径不对时 `grep` 找不见那些键，就会出现“`.env.example` 里
 没有这些变量”的错觉。
 
 先确认模板确实在、且含 7 个待填口令：
@@ -538,7 +538,7 @@ docker compose config --quiet   # 期望无输出；有输出说明还有必填�
 | 三个密钥 | 用 7.3 新生成的 | 必须与本机 `.env` **逐字节相同** |
 | 服务器初始库 | 空的，首启自动建表 | 空表 + 随后导入本机 Postgres 备份 |
 | 本机历史 trace | 留在本机，服务器看不到 | 想看到还要额外迁 ClickHouse（7.9-B） |
-| API 密钥 | 复用旧那对（填 INIT）或 UI 里新建 | 复用旧那对，本机 `backend/.env` 不用改 |
+| API 密钥 | 复用旧那对（填 INIT）或 UI 里新建 | 复用旧那对，本机 `backend/app/.env` 不用改 |
 | 停机 | 无 | 导入那几分钟要停写入 |
 | 以后的风险 | 无历史包袱 | 三个密钥从此不能动 |
 
@@ -606,7 +606,7 @@ grep -E '^(SALT|NEXTAUTH_SECRET|ENCRYPTION_KEY)=' .env    # 与本机一致
 2. 按 7.9-A 导入本机 Postgres 备份。
 3. 重启 `langfuse-web`，用本机原账号登录，确认项目和 `pk/sk` 还在。
 
-验证成功的样子：登录后 UI 里能看到原来的组织/项目/API 密钥，`backend/.env` 里的
+验证成功的样子：登录后 UI 里能看到原来的组织/项目/API 密钥，`backend/app/.env` 里的
 旧 `pk/sk` 继续能上报。**验证失败最常见的原因是三个值有一个抄错了一个字符**，
 现象是 UI 能登录但凭据页打不开或报解密错误——回到第 3 步逐行比对。
 
@@ -625,11 +625,11 @@ docker volume ls | grep langfuse   # 期望为空
 
 **选择二：API 密钥是否复用本机那一对**
 
-本机后端当前用的是 `backend/.env:16-17` 的 `pk-lf-dd20…` / `sk-lf-25bf…`。有两个方案：
+本机后端当前用的是 `backend/app/.env` 的 `pk-lf-dd20…` / `sk-lf-25bf…`。有两个方案：
 
 - 复用（本机 .env 不用改密钥）：在服务器 `.env` 里填整组 `LANGFUSE_INIT_*`，见下面。
 - 不复用：空库首启，浏览器注册账号后在 UI 的 Project Settings → API Keys 里新建一对，
-  再填回本机 `backend/.env`。多一步人工操作，但密钥能轮换。
+  再填回本机 `backend/app/.env`。多一步人工操作，但密钥能轮换。
 
 复用用的 `LANGFUSE_INIT_*` 是**只在空库首次启动生效**的一次性初始化，库里有数据后会被
 静默忽略（所以别指望用它轮换密钥）。填法：
@@ -983,7 +983,7 @@ curl -fsS http://127.0.0.1:3100/api/public/health && echo OK
   改成 `http://127.0.0.1:3110`）。
 - **`Permission denied (publickey)`**：本机还没配免密登录，先 `ssh-copy-id root@<server>`。
 
-此时本机 `backend/.env:18` **保持** `LANGFUSE_BASE_URL="http://127.0.0.1:3100"` 不动，
+此时本机 `backend/app/.env` **保持** `LANGFUSE_BASE_URL="http://127.0.0.1:3100"` 不动，
 7.8 的改动跳过。后续 7.9/7.11 照常。
 
 代价与补偿：
@@ -1101,7 +1101,7 @@ ss -lntu | grep -v '127.0.0.1' | grep -v '::1'
 > `http://127.0.0.1:3100`，只需保留隧道在跑，跳过第 1 步，直接看第 2 步的重启。
 > 下面的域名写法只适用于 7.6 的 Nginx 方案。
 
-1. 把 `backend/.env:18` 的 `LANGFUSE_BASE_URL` 换成**你自己的域名**
+1. 把 `backend/app/.env` 的 `LANGFUSE_BASE_URL` 换成**你自己的域名**
    （本文替换前的占位写法是 `https://langfuse.example.com`）：
 
 ```ini
@@ -1229,7 +1229,7 @@ ssh root@<server> 'chown -R 101:101 /var/lib/docker/volumes/langfuse_langfuse_cl
 ```bash
 # 本机
 cd deploy/langfuse && docker compose up -d     # 卷还在，直接起来
-# backend/.env:18 改回
+# backend/app/.env 改回
 LANGFUSE_BASE_URL=http://127.0.0.1:3100
 # 重启后端
 cd backend && ./start_all.sh
