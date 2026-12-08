@@ -7,7 +7,7 @@
 - 工具少，模型的工具选择错误率也低。
 
 三个工具的分工：
-- describe_dataset  看清有哪些表、字段、样例行（回答前先摸清地形）
+- describe_dataset  按表名核对实时字段、行数、样例行（表定位交给主 agent 的混合检索）
 - run_code          写代码取数 + 计算，返回结论、结构化结果与产物
 - get_artifact      按文件名取回产物（xlsx / png / csv）
 
@@ -98,14 +98,14 @@ def _payload(rendered: str, result: Any) -> CallToolResult:
 
 
 @mcp.tool(meta={"codereact/kind": "describe"})
-def describe_dataset(table: str = "", keyword: str = "", limit: int = 20) -> str:
-    """查看目标库（wms）的表清单，或单张表的字段、行数与样例行。
+def describe_dataset(table: str) -> str:
+    """按表名核对目标库（wms）的实时字段、行数与脱敏样例行，确认字段名和取值格式后再写代码。
 
-    当不知道该用哪张表时，先用 keyword 按业务含义检索（如「应收」「出入库」「积分」）；
-    拿到表名后再传 table 看字段与样例行，确认字段名和取值格式后再写分析代码。
-    传 table 时忽略 keyword 与 limit。
+    本工具不负责找表：表定位由上级代理用 texttosql_search_docs（向量 + BM25 混合检索）
+    完成，表名写在任务书里。表名不确定时不要猜，在结论里写【待确认】交回上级代理。
+    脚本内的 tables(keyword=...) / describe(table) 是另一条路径，会占用执行预算。
     """
-    return service.describe_dataset(table, keyword, limit)
+    return service.describe_dataset(table)
 
 
 @mcp.tool(meta={"codereact/kind": "run"})

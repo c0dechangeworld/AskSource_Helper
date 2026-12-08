@@ -2,21 +2,12 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 from datetime import datetime
 from pathlib import Path
 
 from codereact import masking, rendering, sandbox, server, service
-
-
-def test_split_keyword_handles_compact_chinese():
-    terms = rendering.split_keyword("出入库")
-    assert "出入" in terms and "入库" in terms
-
-    merged = rendering.split_keyword("应收应付")
-    assert "应收" in merged and "应付" in merged
-
-    assert rendering.split_keyword("应收、应付") == ["应收", "应付"]
 
 
 def test_get_artifact_lists_and_inlines_within_session(tmp_path, monkeypatch):
@@ -56,10 +47,16 @@ def test_describe_dataset_returns_readable_error(monkeypatch):
     def boom(*args, **kwargs):
         raise RuntimeError("目标库不可达")
 
-    monkeypatch.setattr(service.dataset, "list_tables", boom)
+    monkeypatch.setattr(service.dataset, "describe_table", boom)
 
-    out = server.describe_dataset()
+    out = server.describe_dataset("po_order")
     assert "查看数据集失败" in out and "目标库不可达" in out
+
+
+def test_describe_dataset_requires_table_and_does_not_find_tables():
+    assert "表名不能为空" in server.describe_dataset("")
+    assert "keyword" not in server.describe_dataset.__name__
+    assert "keyword" not in str(inspect.signature(server.describe_dataset))
 
 
 def test_service_run_analysis_keeps_raw_result_beside_rendered_text(monkeypatch):
@@ -161,7 +158,10 @@ def test_mcp_tool_meta_marks_kinds():
     tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
 
     assert tools["run_code"].meta["codereact/kind"] == "run"
-    assert tools["describe_dataset"].meta["codereact/kind"] == "describe"
+    describe = tools["describe_dataset"]
+    assert describe.meta["codereact/kind"] == "describe"
+    assert set(describe.input_schema["properties"]) == {"table"}
+    assert "keyword" not in describe.input_schema["properties"]
     assert tools["get_artifact"].meta["codereact/kind"] == "artifact"
     # 会话是传输上下文，不该出现在模型可见的参数里
     assert "session_id" not in tools["run_code"].input_schema["properties"]

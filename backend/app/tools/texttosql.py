@@ -468,7 +468,9 @@ class TextToSqlSearchDocsTool(BaseTool):
         "时间范围时，先用本工具定位表，不要先列全表；"
         "术语、字段名、表名这类精确词同样能命中。"
         "已知准确表名就直接用 texttosql_describe_table，"
-        "本工具返回的表名也可直接传给 texttosql_describe_table。"
+        "本工具返回的表名也可直接传给 texttosql_describe_table；"
+        "若后续要交给 analyze_data 做多步分析，把命中的表名与关键字段写进它的 background"
+        " —— 子代理没有本工具，也看不到检索过程。"
     )
     args_schema: ClassVar[Any] = SearchDocsArgs
 

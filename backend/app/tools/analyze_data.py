@@ -41,7 +41,9 @@ class AnalyzeDataArgs(BaseModel):
     background: str = Field(
         default="",
         description="已知信息：涉及的表/字段、统计口径、时间范围、过滤条件、用户原话要点。"
-        "必须把用户给过的口径写进来，子代理看不到对话历史",
+        "表名或字段不确定时，必须先用 texttosql_search_docs 按业务含义混合检索定位表，"
+        "再用 texttosql_describe_table 确认字段，把命中的表名与关键字段写进来。"
+        "子代理看不到对话历史，也没有混合检索工具，只能拿着你给的表名/字段写代码",
     )
     deliverable: str = Field(
         default="",
@@ -58,7 +60,8 @@ class AnalyzeDataArgs(BaseModel):
     max_calls=2,
     example=(
         'analyze_data(goal="近 6 个月各店铺销售额与环比", '
-        'background="用户问的是含税销售额，按付款时间口径", '
+        'background="表 po_order / dim_shop（texttosql_search_docs 命中）；'
+        '含税销售额，按付款时间口径", '
         'deliverable="结论+分月汇总 xlsx")'
     ),
 )
@@ -74,6 +77,9 @@ class AnalyzeDataTool(BaseTool):
         "单条 SQL 表达不了或要写多条 SQL 组合的分析；一句话能答的简单单表查询请直接用 "
         "texttosql_query，不必调用本工具。"
         "任务书必须自包含：用户原话里的口径（时间范围、店铺、含税与否等）要写进 background。"
+        "表名/字段不确定时，先调用 texttosql_search_docs 做混合检索定位表（命中率高于关键词猜表），"
+        "必要时再用 texttosql_describe_table 核对字段，然后把表名与关键字段写进 background；"
+        "子代理没有表检索工具、只有按表名核对实时字段的能力，也看不到本轮对话。"
         "拿到结果后向用户解释结论；结果里有【待确认】的问题必须先问用户，不要替用户做业务假设。"
         "结果里的产物下载链接必须原样写进回答，不要改写、省略或编造文件名。"
     )

@@ -21,13 +21,7 @@ from typing import Any
 
 from . import dataset
 from .masking import redact_text
-from .rendering import (
-    format_size,
-    render_run,
-    render_table,
-    render_table_list,
-    search_tables,
-)
+from .rendering import format_size, render_run, render_table
 from .sandbox import find_artifact, list_artifacts, run_code
 
 __all__ = [
@@ -59,20 +53,20 @@ def register_db_secret() -> None:
         pass
 
 
-def describe_dataset(table: str = "", keyword: str = "", limit: int = 20) -> str:
-    """看表清单 / 单表结构，返回给模型看的文本。"""
+def describe_dataset(table: str) -> str:
+    """按表名核对实时字段、行数与脱敏样例，返回给模型看的文本。
+
+    不做表定位：表定位是主 agent 的 texttosql_search_docs（向量 + BM25）的职责，
+    命中表名写进任务书。这里直连目标库 information_schema，是为了防止画像缓存过期
+    导致子代理拿着旧字段写代码；不提供 keyword 分支，避免两套检索口径并存。
+    """
+    name = (table or "").strip()
+    if not name:
+        return "表名不能为空：本工具只按表名核对字段，不负责找表；表名不确定时写【待确认】交回上级代理。"
     try:
-        if table.strip():
-            return render_table(dataset.describe_table(table.strip()))
-        kw = keyword.strip()
-        if not kw:
-            return render_table_list(dataset.list_tables(None, limit=limit), None)
-        rows, note = search_tables(kw, limit)
-        if not rows:
-            return "没有匹配「%s」的表。换个更贴近表注释的说法再试，或不带 keyword 看全清单。" % kw
-        return render_table_list(rows, kw, note)
+        return render_table(dataset.describe_table(name))
     except dataset.TableNotFound as exc:
-        return "%s。可先用 describe_dataset(keyword=\"...\") 按业务含义找表。" % exc
+        return "%s。表名来自任务书；不确定就写【待确认】交回上级代理重新定位，不要猜表。" % exc
     except Exception as exc:  # 工具内绝不抛异常：抛出去会作废整轮回答
         logger.exception("describe_dataset 失败")
         return "查看数据集失败：%s。请确认目标库是否可达。" % exc

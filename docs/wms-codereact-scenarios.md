@@ -125,6 +125,11 @@ CodeReAct 需要读取 `cashier_record.target_account`、`data_consumer.phone`�
 codereact 以 MCP server 形式提供三个工具（`describe_dataset` / `run_code` / `get_artifact`），
 入口脚本 `codereact-mcp`（等价 `python -m codereact.server`）。两种传输：
 
+`describe_dataset(table)` 只按表名看实时字段、行数与脱敏样例，**不做表定位**：表定位由主
+agent 的 `texttosql_search_docs`（向量 + BM25 混合检索）完成，命中表名写进任务书；子代理
+字段口径拿不准时用它核对，避免拿过期画像写代码。脚本内的 `tables()` / `describe()` 是另一条
+路径（走执行预算）。
+
 **1. streamable HTTP（容器部署，产品链路唯一方式）**
 
 `CODEREACT_MCP_TRANSPORT=streamable-http` 启动后监听 `http://<host>:<port><path>`

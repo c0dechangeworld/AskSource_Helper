@@ -6,14 +6,14 @@
 app 侧（app/codeagent/rendering.py）有一份逐字副本：主进程不再 import codereact
 包，两边由 tests/test_codereact_parity.py 对照钉死，改这里要同步改那边。
 
-本模块遵守 codereact 包约定：不 import app.*。除 search_tables 按需 import
-dataset（依赖 pymysql）外，其余都是纯文本处理 —— 主依赖环境 import 本模块不炸。
+本模块遵守 codereact 包约定：不 import app.*，也不 import dataset（依赖 pymysql），
+全是纯文本处理 —— 主依赖环境 import 本模块不炸。表定位已交给主 agent 的混合检索，
+这里不再有 keyword 检索分支。
 """
 
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
 from .masking import redact_text
@@ -23,9 +23,6 @@ __all__ = [
     "PROFILE_TEXT_LIMIT",
     "clip",
     "format_size",
-    "split_keyword",
-    "search_tables",
-    "render_table_list",
     "render_table",
     "render_run",
 ]
@@ -51,23 +48,6 @@ def clip(text: str, limit: int = PROFILE_TEXT_LIMIT) -> str:
     return "\n".join(kept) + "\n…（内容过长已截断，可用 run_code 精确取数）"
 
 
-def render_table_list(rows: list[dict[str, Any]], keyword: str | None, note: str = "") -> str:
-    head = "目标库共 %d 张表" % len(rows)
-    if keyword:
-        head += "（关键词：%s）" % keyword
-    if note:
-        head += note
-    lines = [head + "（表名：注释｜估算行数）："]
-    for row in rows:
-        comment = row.get("comment") or ""
-        lines.append(
-            "- %s%s｜约 %d 行"
-            % (row["name"], "：" + comment if comment else "", row.get("rows_est") or 0)
-        )
-    lines.append("提示：拿到表名后调 describe_dataset(table=\"...\") 看字段与样例行。")
-    return clip(redact_text("\n".join(lines)))
-
-
 def render_table(profile: dict[str, Any]) -> str:
     lines = ["表 %s%s" % (profile["table"], "：" + profile["comment"] if profile["comment"] else "")]
     lines.append("行数：%d" % profile["row_count"])
@@ -90,49 +70,6 @@ def format_size(size: int) -> str:
     if size < 1024 * 1024:
         return "%.1f KB" % (size / 1024)
     return "%.1f MB" % (size / 1024 / 1024)
-
-
-_SEPARATORS = re.compile(r"[、，,/／\s（）()；;：:]+")
-
-
-def split_keyword(keyword: str) -> list[str]:
-    """把「应收应付」这类连写词拆成能命中表注释的检索词。
-
-    表注释里写的是「应收、应付票据核销目标单据」，整串 LIKE 一定落空；而模型
-    拿到「没有匹配」只会换个说法再试，白白消耗一次调用。这里按分隔符切，
-    中文连写词（无分隔符）再退化成二字窗口，两档就够了。
-
-    二字窗口的阈值取 3 而不是 4：像「出入库」这种三字口语词，注释里写的是
-    「入库出库单」，只有拆成「出入 / 入库」才能命中。
-    """
-    parts = [p for p in _SEPARATORS.split(keyword) if len(p) >= 2]
-    if len(parts) >= 2:
-        return parts
-    compact = _SEPARATORS.sub("", keyword)
-    if len(compact) >= 3:
-        return [compact[i : i + 2] for i in range(len(compact) - 1)]
-    return parts or ([compact] if compact else [])
-
-
-def search_tables(keyword: str, limit: int) -> tuple[list[dict[str, Any]], str]:
-    """先整串匹配，落空再按拆分词合并去重；返回结果与给模型看的说明"""
-    from . import dataset  # 按需导入：dataset 依赖 pymysql，不属于纯渲染路径
-
-    rows = dataset.list_tables(keyword, limit=limit)
-    if rows:
-        return rows, ""
-
-    terms = split_keyword(keyword)
-    merged: dict[str, dict[str, Any]] = {}
-    for term in terms:
-        for row in dataset.list_tables(term, limit=limit):
-            merged[row["name"]] = row
-    if not merged:
-        return [], ""
-    ranked = sorted(
-        merged.values(), key=lambda r: (r.get("rows_est") or 0, r["name"]), reverse=True
-    )
-    return ranked[:limit], "（整串无命中，已按 %s 拆分匹配）" % "、".join(terms)
 
 
 def render_run(

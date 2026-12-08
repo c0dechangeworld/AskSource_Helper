@@ -71,13 +71,11 @@ _RUN_SPEC = ToolSpec(
 
 _DESCRIBE_SPEC = ToolSpec(
     name="describe_dataset",
-    description="查看表清单或单表结构。",
+    description="按表名核对实时字段、行数与样例行。",
     input_schema={
         "type": "object",
-        "properties": {
-            "table": {"type": "string", "default": ""},
-            "keyword": {"type": "string", "default": ""},
-        },
+        "properties": {"table": {"type": "string"}},
+        "required": ["table"],
     },
     kind="describe",
 )
@@ -96,9 +94,9 @@ class _FakeSandbox:
         result = self.runs.pop(0) if self.runs else RunResult(ok=False, error="脚本耗尽")
         return CodeAgentOutput(result=result)
 
-    def describe_dataset(self, table: str, keyword: str) -> str:
-        self.calls.append(("describe_dataset", table, keyword))
-        return self.describes.pop(0) if self.describes else "表清单……"
+    def describe_dataset(self, table: str) -> str:
+        self.calls.append(("describe_dataset", table))
+        return self.describes.pop(0) if self.describes else "表结构……"
 
 
 def _hooks(sandbox: _FakeSandbox, rendered: str = "") -> CodeAgentHooks:
@@ -107,9 +105,7 @@ def _hooks(sandbox: _FakeSandbox, rendered: str = "") -> CodeAgentHooks:
             output = sandbox.run_code(arguments.get("code", ""), int(arguments.get("timeout_s") or 30))
             return CodeAgentOutput(result=output.result, rendered=rendered)
         return CodeAgentOutput(
-            rendered=sandbox.describe_dataset(
-                str(arguments.get("table") or ""), str(arguments.get("keyword") or "")
-            )
+            rendered=sandbox.describe_dataset(str(arguments.get("table") or ""))
         )
 
     return CodeAgentHooks(
@@ -240,7 +236,7 @@ def test_helper_calls_are_counted(monkeypatch):
     sandbox = _FakeSandbox(runs=[], describes=["表 po_order……"])
     model = _ScriptedModel(
         script=[
-            _call("describe_dataset", {"keyword": "订单"}, "d1"),
+            _call("describe_dataset", {"table": "po_order"}, "d1"),
             AIMessage(content="【待确认】用哪张单据表？"),
         ]
     )
@@ -250,7 +246,7 @@ def test_helper_calls_are_counted(monkeypatch):
 
     assert result.helper_calls == 1
     assert result.run_calls == 0
-    assert sandbox.calls == [("describe_dataset", "", "订单")]
+    assert sandbox.calls == [("describe_dataset", "po_order")]
     assert "辅助查询 1 次" in render_result(result)
 
 
@@ -575,7 +571,7 @@ def test_mcp_hooks_discover_tools_and_call(monkeypatch):
         seen.append((tool, arguments, read_timeout, session_id))
         if tool == "run_code":
             return {"ok": True, "run_id": "r1"}, "MCP 渲染文本"
-        return None, "表清单……"
+        return None, "表结构……"
 
     monkeypatch.setattr(mcp_hooks, "_invoke", fake_invoke)
 
@@ -594,7 +590,7 @@ def test_mcp_hooks_discover_tools_and_call(monkeypatch):
     assert seen[0][2] >= 30
     assert seen[0][3] == "42"
 
-    assert hooks.call("describe_dataset", {"table": "", "keyword": "订单"}).rendered == "表清单……"
+    assert hooks.call("describe_dataset", {"table": "po_order"}).rendered == "表结构……"
 
 
 def test_mcp_hooks_reject_missing_structured_result(monkeypatch):
