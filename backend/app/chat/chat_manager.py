@@ -63,6 +63,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # 导入 app.tools 这个包 = 注册全部内置工具（各模块的 @register_tool 在导入期执行）。
 # 只调 get_tools() 不会触发注册，漏掉这行的症状是「工具默默消失了」且不报错。
 import app.tools  # noqa: F401
+from app.codeagent import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
 from app.graph import get_tool_spec, get_tools, tool_is_available
 from app.graph.stream_protocol import (
     ev_citations,
@@ -471,10 +472,12 @@ class ModelAgent:
         thinking 走 context 交给图里的中间件：True 且该行支持深度思考时才换成深度态模型
         （实测 astream_events 的 context kwarg 原样到达 request.runtime.context）。
         tool_names 同理：None=模型池全部工具，[]=禁用所有工具，列表=只给白名单。
+        CODE_MODEL_CONTEXT_KEY 同理：带上本轮代码代理该用的模型实例，由 analyze_data
+        工具经 ToolRuntime 读出（见 app.codeagent）。
 
-        session_id / user_id 只用于观测：启用了 Langfuse 时写进 config.metadata 的
-        langfuse_session_id / langfuse_user_id，同会话的多轮才会被串成一条 trace、
-        也才能按用户过滤。它们不参与提示词，不改变图的行为。
+        session_id 另经图上下文交给 analyze_data（CODE_SESSION_CONTEXT_KEY），用于沙箱
+        产物按会话隔离与下载归属校验；user_id 仍只用于观测。启用 Langfuse 时两者写进
+        config.metadata 的 langfuse_session_id / langfuse_user_id。它们都不进提示词。
 
         reasoning 是思考增量（只在深度档出现），来自 ReasoningChatOpenAI 接住的
         reasoning_content，与正文 token 分事件下发，不进回答文本也不落库。
@@ -513,11 +516,23 @@ class ModelAgent:
         messages = [*head, *turns]
         # callback 走 config 而不是 create_agent：config 在调用期合并，既能覆盖全部
         # 模型调用（含中间件换模型后的深度态那份），又不影响图本身的复用。
+        use_thinking = self.effective_thinking(thinking)
+        # 代码代理的模型跟随本轮思考档位：深度档下子代理也用深度态那份。
+        # 经图上下文交给 analyze_data 工具（ToolRuntime 注入），不进提示词。
+        # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有 chat_model
+        thinking_model = getattr(self, "thinking_model", None)
+        code_model = (
+            thinking_model
+            if (use_thinking and thinking_model is not None)
+            else getattr(self, "chat_model", None)
+        )
         astream_kwargs: dict[str, Any] = {
             "version": "v2",
             "context": {
-                "thinking": self.effective_thinking(thinking),
+                "thinking": use_thinking,
                 "tool_names": list(tool_names) if tool_names is not None else None,
+                CODE_MODEL_CONTEXT_KEY: code_model,
+                CODE_SESSION_CONTEXT_KEY: str(session_id) if session_id is not None else "",
             },
         }
         # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有这个属性

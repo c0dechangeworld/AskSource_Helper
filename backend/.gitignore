@@ -35,3 +35,9 @@ htmlcov/
 
 # 运行时导出的 Excel（app/tools/excel_export.py 的落盘目录）
 exports/
+
+# 运行时产物（codereact 沙箱的 run 目录）
+var/
+
+# CodeReAct 沙箱产物（codereact/sandbox.py 的默认目录）
+var/codereact/

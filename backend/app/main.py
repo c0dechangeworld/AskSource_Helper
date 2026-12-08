@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from .agents.router import router as agents_router
+from .artifacts import router as artifacts_router
 from .chat import ChatManager
 from .chat.router import router as chat_router
 from .context.router import router as context_router
@@ -66,6 +67,9 @@ app.include_router(workspace_router)
 
 # 挂载 texttosql 路由（/texttosql，目标库表结构文档与样例数据）
 app.include_router(texttosql_router)
+
+# 挂载产物下载路由（/artifacts/download，需登录且按会话归属校验）
+app.include_router(artifacts_router)
 
 
 @app.get("/", tags=["health"])

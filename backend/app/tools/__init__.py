@@ -7,6 +7,7 @@
 因为注册表空着也不会报错，模型只是少一个能力。
 """
 
+from . import analyze_data  # noqa: F401  导入即执行 @register_tool
 from . import current_datetime  # noqa: F401  导入即执行 @register_tool
 from . import excel_export  # noqa: F401  导入即执行 @register_tool
 from . import read_url  # noqa: F401  导入即执行 @register_tool
@@ -15,6 +16,7 @@ from . import web_search  # noqa: F401 导入即执行 @register_tool
 from app.memory import tools as memory_tools  # noqa: F401  导入即注册长期记忆工具
 
 __all__ = [
+    "analyze_data",
     "current_datetime",
     "excel_export",
     "memory_tools",

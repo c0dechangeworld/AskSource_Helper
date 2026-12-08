@@ -36,10 +36,29 @@ dev = [
     "pytest>=7.0",
     "pytest-cov>=4.0",
 ]
+# CodeReAct 沙箱（codereact/）：故意独立成组，后端主依赖不引 pandas/numpy。
+# remote 部署只给沙箱容器装这一组：pip install ".[codereact]"；
+# 本地 direct（默认）主进程也要 pymysql，同样装这一组即可。
+codereact = [
+    "mcp>=1.2",
+    "pandas>=2.0",
+    "openpyxl>=3.1",
+    "pymysql>=1.1",
+    # 场景 5 要画图；沙箱把 MPLCONFIGDIR 指到产物目录，字体缓存不会写 ~/.cache
+    "matplotlib>=3.8",
+]
+
+# MCP server 的入口点：client 配置里写 command = "codereact-mcp" 即可，
+# 不依赖 `python -m`（后者在独立 venv 部署时容易找错解释器）。
+[project.scripts]
+codereact-mcp = "codereact.server:main"
+codereact-http = "codereact.http_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["app*", "auth*"]
+# codereact 必须列进来：漏掉时 editable 安装靠 sys.path 仍能跑，
+# 换成 pip install . 就 ModuleNotFoundError，属于最难查的那类事故。
+include = ["app*", "auth*", "codereact*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -88,7 +88,7 @@ CodeReAct 的差别：模型写代码做事，可以在一个沙箱里**分页�
 - **执行步骤**
   1. 多轮取数（销售、采购、出入库）；
   2. `pandas` 做透视、同比环比、ABC 分级、结构占比；
-  3. `openpyxl` 生成多 sheet + 折线图；
+  3. 单表用 `save_excel(rows, name, title=...)`（与主 agent 导出格式一致），多 sheet / 折线图用 `openpyxl` / `matplotlib` 自己写；
   4. 返回文件名与关键结论。
 - **成功判定**：报表各店合计与其 `se_order` 聚合一致；文件可打开且 sheet 数与声明一致。
 
@@ -113,3 +113,105 @@ CodeReAct 需要读取 `cashier_record.target_account`、`data_consumer.phone`�
 - 场景 2 / 3 需要未脱敏数据才能算准，但输出仍走脱敏；
 - 明细导出（Excel）继续复用现有脱敏链路，避免绕过边界；
 - 执行器侧仍须复用 `_validate_readonly`，保持「只读、单库、语句超时」三条约束。
+
+实现侧的对应保障（与上面对着看）：
+- `runner.py` 的 `q()` 走 `codereact/sqlguard.validate_readonly`（与 `app/tools/texttosql.py` 的实现由 `tests/test_codereact_parity.py` 钉死一致）；
+- 回传文本统一过 `masking.redact_text`：列语义脱敏之外，数据库密码这类登记过的密钥一律替换成 `***`；
+- 沙箱默认禁止网络与子进程，文件只能写进本次产物目录、读不到 `.env`/私钥；
+- 结果走文件协议，用户代码往 stdout 写垃圾不会打坏整次运行。
+
+## 五、接入（MCP client 配置）
+
+codereact 以 MCP stdio server 形式提供三个工具（`describe_dataset` / `run_analysis` / `get_artifact`），
+入口脚本 `codereact-mcp`（等价 `python -m codereact.server`）。任何支持 MCP 的客户端都可以挂：
+
+```json
+{
+  "mcpServers": {
+    "codereact": {
+      "command": "codereact-mcp",
+      "args": [],
+      "cwd": "backend/",
+      "env": {
+        "CODEREACT_DATABASE_URL": "mysql+pymysql://readonly:***@127.0.0.1:3306/wms"
+      }
+    }
+  }
+}
+```
+
+安装：`pip install -e ".[codereact]"`（后端主依赖不需要 pandas/matplotlib/mcp）。
+`cwd` 指向 `backend/`，server 自身与沙箱子进程（`python -m codereact.runner`）都要能 import 到 `codereact` 包。
+
+### 环境变量
+
+| 变量 | 作用 | 默认 |
+|---|---|---|
+| `CODEREACT_DATABASE_URL` | 目标库连接串（优先级最高） | —— |
+| `TEXTTOSQL_DATABASE_URL` | 与 app 的 TextToSQL 共用只读账号 | —— |
+| `APP_DATABASE_URL` | 取 backend/.env 的连接，库名换成 `CODEREACT_DB` | —— |
+| `CODEREACT_DB` | 库名 | `wms` |
+| `CODEREACT_ARTIFACT_DIR` | 产物根目录 | `<backend>/var/codereact` |
+| `CODEREACT_RETENTION_HOURS` | run 目录保留时长，`<=0` 表示不限时长 | `24` |
+| `CODEREACT_MAX_RUNS` | run 目录数量上限，超出删最老 | `100` |
+
+产物默认只列**本次会话**（MCP server 进程生命周期）内创建的 run；
+`get_artifact(name, include_history=True)` 才翻历史 run。超龄/超额的 run 目录会在每次
+`run_analysis` 时顺手删掉，产物要留久请自行拷走或调大上面两个变量。
+
+### 与产品对话链路的关系
+
+产品对话链路已经内置接入（不走 MCP 客户端），分工是「主 agent 下发任务书、代码代理闭环」：
+
+- 主 agent（`app/chat`）只做意图理解、任务下发（`analyze_data` 工具，任务书 = 目标/背景口径/期望产出）、
+  结果解释与追问；它不写代码、也看不到报错；
+- 代码代理（`app/codeagent`）持有「生成代码 → 沙箱执行 → 报错修复」的完整闭环
+  （`runner.run_task`，预算：模型 8 轮 / 执行 5 次 / 240 秒），修错过程不进主对话上下文，
+  只回一个信封（结论 / 结构化结果 / 产物 / 【待确认】问题）；
+- 代码代理的执行面就是本包的沙箱能力（`describe_dataset` / `run_code`，直连
+  `codereact.sandbox`，不经 MCP stdio）；语义不确定（口径/用哪张表）时子代理交回
+  【待确认】问题，由主 agent 向用户追问，不替用户猜。
+
+MCP 形态（`codereact-mcp`）保留给外部客户端接入：配置见上方 mcpServers 示例，
+六个场景也可以先在外部 MCP 客户端里跑通。
+
+### 独立部署（沙箱与 app 分进程 / 分容器）
+
+`CODEREACT_TRANSPORT=remote` 时，app 主进程不再直连 `codereact.sandbox`，改为调用
+`codereact-http`（`codereact/http_server.py`，标准库 HTTP JSON 服务，零额外依赖）：
+
+| 端点 | 作用 |
+|---|---|
+| `GET /health` | `available()` 探活；不通就不挂载 `analyze_data` |
+| `POST /describe` | 表清单 / 表结构，返回 `{text}` |
+| `POST /run` | 返回 `{rendered, result}`，`result` 是原始 `RunResult`（JSON-safe、已脱敏） |
+| `POST /artifact` | 按会话取产物，返回 `{text}` |
+
+所有端点要求 `Authorization: Bearer $CODEREACT_HTTP_TOKEN`；服务默认只监听
+`127.0.0.1:8765`，来源限制由部署侧网络策略负责，容器加固（无网 / 只读根 fs /
+独立 uid / cgroup）仍是外层的事。
+
+| 变量 | 侧 | 作用 | 默认 |
+|---|---|---|---|
+| `CODEREACT_TRANSPORT` | app | `direct` / `remote` | `direct` |
+| `CODEREACT_URL` | app | 沙箱 HTTP 地址 | `http://127.0.0.1:8765` |
+| `CODEREACT_TOKEN` | app | 与沙箱侧 token 一致 | 空 |
+| `CODEREACT_TIMEOUT_SECONDS` | app | HTTP 客户端超时 | `120` |
+| `CODEREACT_ARTIFACT_DIR` | app / 沙箱 | 共享产物卷在两侧的挂载点（各自配置） | `<backend>/var/codereact` |
+| `CODEREACT_HTTP_TOKEN` | 沙箱 | 服务鉴权 token，未设置则拒绝启动 | —— |
+| `CODEREACT_HTTP_HOST` / `CODEREACT_HTTP_PORT` | 沙箱 | 监听地址 | `127.0.0.1` / `8765` |
+| `CODEREACT_HTTP_MAX_CONCURRENCY` | 沙箱 | 同时执行的 run 上限 | `4` |
+
+会话与产物：
+
+- `session_id` 由 `ModelAgent.astream` 写进图上下文，经 `analyze_data → run_task → hooks`
+  一路带到沙箱；每个 run 目录落盘 `.session` 记录归属，不依赖进程内会话字典；
+- app 侧 `GET /artifacts/download?session_id=&run_id=&name=` 先查 DB 会话归属，再比对
+  `.session`，跨用户一律 404；信封里的产物是 markdown 下载链接，前端
+  `ChatMarkdown` 拦截点击、带 Bearer 取 Blob 后触发下载；
+- 两侧必须挂载同一份共享卷。若没有共享卷，需要把产物层换成对象存储 + 预签名 URL
+  （当前实现按共享卷假设）。
+
+`direct`（默认）保持本机直连，适合本地开发，此时主进程需要 `pymysql`；
+`remote` 时 `.[codereact]` 只装沙箱容器。灰度切换只改 `CODEREACT_TRANSPORT`，
+`runner.run_task` / `analyze_data` / 主 agent 链路都不用动。

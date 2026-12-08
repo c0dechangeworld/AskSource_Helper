@@ -43,6 +43,17 @@ class Settings(BaseSettings):
     # 缓存条数上限：防止海量一次性令牌把内存撑爆（超出后按 LRU 淘汰）
     introspect_cache_max_entries: int = 2048
 
+    # ---- CodeReAct 沙箱执行面 ----
+    # direct = 本机直连 codereact 模块（本地开发默认）；
+    # remote = 调用独立部署的 codereact-http（沙箱容器），主进程不装 .[codereact] 重依赖
+    codereact_transport: str = "direct"
+    codereact_url: str = "http://127.0.0.1:8765"
+    codereact_token: str = ""
+    codereact_timeout_seconds: float = 120.0
+    # 共享产物卷在 app 侧的挂载点（沙箱侧对应 CODEREACT_ARTIFACT_DIR）；
+    # 空 = <backend>/var/codereact，与沙箱默认值一致，便于同机开发
+    codereact_artifact_dir: str = ""
+
 
 @lru_cache
 def get_app_settings() -> Settings:

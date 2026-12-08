@@ -1,0 +1,249 @@
+"""数据分析代码代理的受限执行循环：任务书进、信封出。
+
+主 agent 只下发任务书（analyze_data 工具），本模块负责「写代码 → 沙箱执行 →
+报错修复」的闭环，预算内收敛到结论；主对话上下文里只留最终信封
+（结论 / 结构化结果 / 产物 / 待确认问题），不掺任何代码与报错。
+
+循环是手写的而不是再套一层 create_agent：这里要的就是一个有界的机械循环 ——
+模型轮数、代码执行次数、墙钟预算必须精确可控；运行事实（emit 结果、产物、
+最后一次错误）由执行钩子直接记录进 CodeAgentResult，不依赖模型复述。
+修错纪律写在系统提示词（prompt.CODE_AGENT_SYSTEM_PROMPT）里。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+from codereact.masking import redact_text
+from codereact.rendering import clip, format_size
+
+from .prompt import CODE_AGENT_SYSTEM_PROMPT, build_brief
+from .tools import CodeAgentHooks, build_tools, default_hooks
+
+logger = logging.getLogger(__name__)
+
+# 预算：修错是有意义的，但每多一轮都在烧钱与时间；超预算就如实交回部分结果，
+# 而不是让循环失控（这正是「闭环关在子代理里」要防的事）。
+MAX_MODEL_TURNS = 8       # 模型调用轮数上限
+MAX_RUN_CALLS = 5         # run_code 执行次数上限（首轮 + 修复预算）
+DEFAULT_DEADLINE_S = 240  # 整个任务的墙钟上限（秒）
+ENVELOPE_LIMIT = 8000     # 回给主 agent 的信封长度上限
+
+_RUN_BUDGET_MSG = (
+    "run_code 执行预算已用尽（最多 %d 次）。不要再调用 run_code，"
+    "请基于已完成的结果与错误信息直接给出最终回复。"
+)
+
+_STOP_LABELS = {
+    "run_budget": "代码执行次数用尽",
+    "turn_budget": "模型轮次用尽",
+    "deadline": "任务超时",
+    "model_error": "模型调用失败",
+}
+
+
+@dataclass
+class CodeAgentResult:
+    """一次代码代理运行的全部事实；render_result 由此拼信封。"""
+
+    answer: str = ""            # 模型最终回复（可能含【待确认】问题）
+    turns: int = 0              # 模型调用轮数
+    run_calls: int = 0          # run_code 实际执行次数
+    describe_calls: int = 0     # describe_dataset 调用次数
+    failed_runs: int = 0        # 其中报错的执行次数
+    runs: list = field(default_factory=list)  # RunResult 原样留档
+    exhausted: bool = False     # 预算耗尽 / 异常终止（结论可能不完整）
+    stop_reason: str = "done"   # done | run_budget | turn_budget | deadline | model_error
+    last_error: str = ""
+    elapsed_ms: int = 0
+
+
+def _text_of(content: Any) -> str:
+    """消息 content 容错取值：str 或分块 list（推理模型的多模态形状）"""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text") or "")
+        return "".join(parts)
+    return ""
+
+
+def _artifact_url(session_id: str, run_id: str, name: str) -> str:
+    """信封里的下载链接；前端拦截后带 Bearer 取 Blob（普通 <a> 不带鉴权头）。"""
+    from urllib.parse import quote
+
+    return "/artifacts/download?session_id=%s&run_id=%s&name=%s" % (
+        quote(str(session_id), safe=""),
+        quote(str(run_id), safe=""),
+        quote(str(name), safe=""),
+    )
+
+
+def render_result(result: CodeAgentResult, *, session_id: str | None = None) -> str:
+    """把运行结果压成主 agent 能读的信封：结论、结构化结果、产物、最后错误。
+
+    结论取模型最终回复；数字与产物取自执行钩子记录的运行事实（不信模型复述）。
+    正文统一过脱敏与长度截断；产物链接单独拼在末尾，避免 URL 里的长数字串
+    被兜底打码规则改坏。
+    """
+    parts: list[str] = []
+    parts.append("【结论】\n%s" % (result.answer.strip() or "（数据分析子代理未给出结论）"))
+
+    summary = "模型 %d 轮、代码执行 %d 次（其中 %d 次报错）" % (
+        result.turns,
+        result.run_calls,
+        result.failed_runs,
+    )
+    if result.describe_calls:
+        summary += "、表结构查询 %d 次" % result.describe_calls
+    summary += "，耗时 %.1fs" % (result.elapsed_ms / 1000.0)
+    if result.exhausted:
+        summary += "；%s，以下为已完成部分" % _STOP_LABELS.get(result.stop_reason, result.stop_reason)
+    parts.append("【执行摘要】\n%s" % summary)
+
+    stats = next(
+        (
+            run.get("result")
+            for run in reversed(result.runs)
+            if run.get("ok") and run.get("result")
+        ),
+        None,
+    )
+    if stats:
+        parts.append("【结构化结果】\n%s" % json.dumps(stats, ensure_ascii=False, indent=2, default=str))
+
+    if result.last_error:
+        parts.append("【最后一次错误】\n%s" % result.last_error)
+
+    text = redact_text("\n\n".join(parts))
+
+    artifacts: list[tuple[dict[str, Any], str]] = []
+    seen: set[str] = set()
+    for run in reversed(result.runs):
+        run_id = str(run.get("run_id") or "")
+        for item in run.get("artifacts") or []:
+            name = str(item.get("name") or "")
+            if name and name not in seen:
+                seen.add(name)
+                artifacts.append((item, run_id))
+    if artifacts:
+        lines = ["【产物】"]
+        for item, run_id in artifacts:
+            name = str(item.get("name") or "")
+            label = redact_text("%s（%s）" % (name, format_size(int(item.get("size_bytes") or 0))))
+            if session_id and run_id:
+                label = "[%s](%s)" % (label, _artifact_url(session_id, run_id, name))
+            lines.append("- " + label)
+        if session_id:
+            lines.append("以上下载链接请原样呈现给用户，不要改写或省略。")
+        text += "\n\n" + "\n".join(lines)
+
+    return clip(text, ENVELOPE_LIMIT)
+
+
+async def run_task(
+    goal: str,
+    background: str = "",
+    deliverable: str = "",
+    *,
+    model: Any,
+    callbacks: Sequence[Any] | None = None,
+    hooks: CodeAgentHooks | None = None,
+    session_id: str | None = None,
+    max_turns: int = MAX_MODEL_TURNS,
+    max_run_calls: int = MAX_RUN_CALLS,
+    deadline_s: float = DEFAULT_DEADLINE_S,
+) -> CodeAgentResult:
+    """跑完一轮「生成 → 执行 → 报错修复」闭环，返回带全部运行事实的结果。
+
+    model：驱动闭环的 chat 模型（由 analyze_data 工具从图上下文取本轮对话的模型）；
+    callbacks：透传给模型调用的观测回调（如 Langfuse），与主对话同一条 trace；
+    hooks：执行环境（默认按 transport 选 direct / remote），测试注入假实现；
+    session_id：透给执行面做产物会话隔离，并用于信封里的下载链接；
+    max_turns / max_run_calls / deadline_s：三道预算，任一耗尽就停止并如实交回部分结果。
+    本函数不抛异常路径上的业务错误（错误进 CodeAgentResult），但入参编程错误不在其列。
+    """
+    result = CodeAgentResult()
+    started = time.perf_counter()
+    deadline = time.monotonic() + max(0.0, float(deadline_s))
+
+    def record(run: Any) -> None:
+        result.runs.append(run)
+        if not run.get("ok"):
+            result.failed_runs += 1
+            result.last_error = str(run.get("error") or "")[:2000]
+
+    tools = build_tools(hooks or default_hooks(session_id), on_run=record)
+    by_name = {t.name: t for t in tools}
+    bound = model.bind_tools(list(tools))
+    messages: list[Any] = [
+        SystemMessage(content=CODE_AGENT_SYSTEM_PROMPT),
+        HumanMessage(content=build_brief(goal, background, deliverable)),
+    ]
+    invoke_kwargs: dict[str, Any] = {}
+    if callbacks:
+        invoke_kwargs["config"] = {"callbacks": list(callbacks)}
+
+    run_budget_hit = False
+    for _ in range(max_turns):
+        if time.monotonic() > deadline:
+            result.stop_reason = "deadline"
+            break
+        result.turns += 1
+        try:
+            ai = await bound.ainvoke(messages, **invoke_kwargs)
+        except Exception as exc:  # 上游抖动不该把异常裸抛给主 agent
+            result.stop_reason = "model_error"
+            result.last_error = "模型调用失败：%s" % exc
+            break
+        messages.append(ai)
+        calls = list(getattr(ai, "tool_calls", None) or [])
+        if not calls:
+            result.answer = _text_of(getattr(ai, "content", ""))
+            result.stop_reason = "done"
+            break
+        for call in calls:
+            name = str(call.get("name") or "")
+            args = dict(call.get("args") or {})
+            call_id = str(call.get("id") or name)
+            entry = by_name.get(name)
+            if entry is None:
+                messages.append(ToolMessage("未知工具 %s" % name, tool_call_id=call_id))
+                continue
+            if name == "run_code" and result.run_calls >= max_run_calls:
+                run_budget_hit = True
+                messages.append(ToolMessage(_RUN_BUDGET_MSG % max_run_calls, tool_call_id=call_id))
+                continue
+            if time.monotonic() > deadline:
+                result.stop_reason = "deadline"
+                messages.append(ToolMessage("任务超时，停止执行。", tool_call_id=call_id))
+                break
+            if name == "run_code":
+                result.run_calls += 1
+            elif name == "describe_dataset":
+                result.describe_calls += 1
+            try:
+                output = await entry.ainvoke(args)
+            except Exception as exc:  # 工具层已兜底，这里再兜一层防假实现/环境异常
+                output = "执行出错：%s" % exc
+            messages.append(ToolMessage(str(output), tool_call_id=call_id))
+        if result.stop_reason == "deadline":
+            break
+    else:
+        result.stop_reason = "run_budget" if run_budget_hit else "turn_budget"
+
+    if result.stop_reason != "done":
+        result.exhausted = True
+    result.elapsed_ms = round((time.perf_counter() - started) * 1000)
+    return result

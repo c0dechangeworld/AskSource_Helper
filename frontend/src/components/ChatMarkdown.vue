@@ -2,6 +2,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MarkdownItVueStreaming } from 'markdown-it-vue3'
 import 'markdown-it-vue3/dist/markdown-it-vue3.css'
+import { downloadArtifact } from '../api/artifacts'
 
 const props = withDefaults(
   defineProps<{
@@ -88,6 +89,15 @@ function decorateCitations(el: HTMLElement) {
 
 function onClick(e: MouseEvent) {
   const target = e.target as HTMLElement
+
+  // 产物链接走带 Bearer 的 Blob 下载；直接放行 <a> 会因为缺少鉴权头拿到 401
+  const link = target.closest<HTMLAnchorElement>('a[href^="/artifacts/download"]')
+  if (link) {
+    e.preventDefault()
+    const href = link.getAttribute('href')
+    if (href) void downloadArtifact(href).catch((err) => console.error('[artifact] 下载失败', err))
+    return
+  }
 
   const chip = target.closest<HTMLElement>('[data-cite]')
   if (chip) {
