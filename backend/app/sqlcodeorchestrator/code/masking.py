@@ -6,7 +6,7 @@
 有意副本，两边由 tests/test_codereact_parity.py 逐项钉死，改一边忘另一边会被拦下。
 
 只搬 app 真正用到的两个函数：mask_value 属于沙箱侧「把数据交给代码」的出口，
-app 侧对应实现是 app/texttosql/profiler.py，不在这里重复。
+app 侧对应实现是 app/sqlcodeorchestrator/sql/profiler.py，不在这里重复。
 """
 
 from __future__ import annotations

@@ -1,9 +1,9 @@
 """TextToSQL 的 ReAct 工具集：把 Table Profile 与只读查询暴露成模型可调用的工具。
 
 分工：
-- app/texttosql/service.py —— 画像的读库实现（表清单 / 单表 / 整库）
-- app/texttosql/vector_index.py —— 表文档的 Milvus 混合检索
-- app/texttosql/profiler.py —— 脱敏与标识符转义
+- app/sqlcodeorchestrator/sql/service.py —— 画像的读库实现（表清单 / 单表 / 整库）
+- app/sqlcodeorchestrator/sql/vector_index.py —— 表文档的 Milvus 混合检索
+- app/sqlcodeorchestrator/sql/profiler.py —— 脱敏与标识符转义
 - 本文件 —— 模型看到什么：工具名、description、入参、返回文本
 
 四个工具构成一个闭环：
@@ -35,13 +35,13 @@ from sqlalchemy import text
 from app.database import AsyncSessionLocal
 from app.graph.tools import ToolCategory, register_tool
 
-from app.texttosql import service as texttosql_service
-from app.texttosql import vector_index
-from app.texttosql.config import get_target_database
-from app.texttosql.profiler import mask_value
-from app.texttosql.render import render_table
-from app.texttosql.schemas import TableProfile
-from app.texttosql.service import TableNotFound
+from . import service as texttosql_service
+from . import vector_index
+from .config import get_target_database, get_target_url
+from .profiler import mask_value
+from .render import render_table
+from .schemas import TableProfile
+from .service import TableNotFound
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +102,9 @@ class QueryArgs(BaseModel):
         description=(
             "单条只读 SELECT 或 WITH 查询；不要写 INSERT/UPDATE/DELETE/DDL，"
             "也不要写多条语句。可以先用 texttosql_describe_table 看字段名再写。"
+            "问“哪些/是否有/算错了几个”这类需要全量判断的问题，"
+            "用 COUNT/SUM(CASE WHEN)/GROUP BY 一条聚合 SQL 得出计数和结论，"
+            "不要靠 LIMIT 分批翻页反复查询。"
         )
     )
     max_rows: int = Field(default=20, description="最多返回多少行，1~50，默认 20")
@@ -322,9 +325,10 @@ _availability_cache: tuple[float, bool] | None = None
 def _probe_target_database(timeout: float = 3.0) -> bool:
     """带 TTL 的目标库连通性探测；任何异常都当不可用。
 
-    available() 是同步类方法（工具注册表在建池时同步调用），所以这里必须同步返回：
-    复用已缓存的结论，缓存过期则新起一个事件循环跑一次 SELECT 1。
-    建池本身很快，3 秒超时只是防止目标库半开连接把启动拖住。
+    available() 是同步类方法，而建池发生在 lifespan / reload 的**运行中的事件循环**里，
+    所以这里不能用 asyncio.run —— 它会直接抛 RuntimeError，被 tool_is_available 吞掉后
+    三个 texttosql 工具会被误判为「缺密钥」而整体不挂载。改用 pymysql 同步连接做探测，
+    既无事件循环冲突，也不会污染异步引擎的连接池（异步引擎留给真正的查询用）。
     """
     global _availability_cache
     now = time.monotonic()
@@ -334,18 +338,35 @@ def _probe_target_database(timeout: float = 3.0) -> bool:
     ok = False
     if get_target_database():
         try:
-            engine = texttosql_service.get_engine()
-            ok = asyncio.run(_ping(engine, timeout))
+            import pymysql
+
+            url = get_target_url()
+            conn = pymysql.connect(
+                host=url.host or "127.0.0.1",
+                port=int(url.port or 3306),
+                user=url.username or "",
+                password=url.password or "",
+                database=url.database or "",
+                connect_timeout=timeout,
+                read_timeout=timeout,
+                write_timeout=timeout,
+            )
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                    cursor.fetchone()
+            finally:
+                conn.close()
+            ok = True
         except Exception as exc:
             logger.debug("目标库探测失败：%s", exc)
     _availability_cache = (now, ok)
     return ok
 
 
-async def _ping(engine: Any, timeout: float) -> bool:
-    async with engine.connect() as conn:
-        await asyncio.wait_for(conn.execute(text("SELECT 1")), timeout=timeout)
-    return True
+def target_database_available() -> bool:
+    """目标库可用性的公共入口（供编排器判断是否挂载），与工具探测共享 TTL 缓存。"""
+    return _probe_target_database()
 
 
 @register_tool(
@@ -354,6 +375,9 @@ async def _ping(engine: Any, timeout: float) -> bool:
     icon="table",
     label="列出数据表",
     max_calls=3,
+    # 只作为编排器 sql 节点的工具箱；主 agent 的入口是 data_orchestrator，
+    # 不让四个工具各自暴露，避免模型绕开计划直接拼 SQL。
+    enabled_by_default=False,
     example="texttosql_list_tables()",
 )
 class TextToSqlListTablesTool(BaseTool):
@@ -415,6 +439,7 @@ class TextToSqlListTablesTool(BaseTool):
     icon="file-text",
     label="查看表画像",
     max_calls=6,
+    enabled_by_default=False,
     example='texttosql_describe_table(table="po_order")',
 )
 class TextToSqlDescribeTableTool(BaseTool):
@@ -455,6 +480,7 @@ class TextToSqlDescribeTableTool(BaseTool):
     icon="search",
     label="检索表文档",
     max_calls=4,
+    enabled_by_default=False,
     example='texttosql_search_docs(query="订单与客户关联", limit=3)',
 )
 class TextToSqlSearchDocsTool(BaseTool):
@@ -530,6 +556,7 @@ class TextToSqlSearchDocsTool(BaseTool):
     icon="play",
     label="只读查询",
     max_calls=5,
+    enabled_by_default=False,
     example='texttosql_query(sql="SELECT order_no, status FROM po_order LIMIT 10")',
 )
 class TextToSqlQueryTool(BaseTool):
@@ -540,6 +567,7 @@ class TextToSqlQueryTool(BaseTool):
         "对目标业务库执行单条只读 SELECT / WITH 查询，返回少量脱敏后的行。"
         "写 SQL 前先用 texttosql_describe_table 确认表名与字段名；"
         "只允许查询，不允许写入或改结构。行数会自动限制。"
+        "需要判断“哪些/全部/有没有算错”时，用聚合 SQL 一次拿到结论，不要分页反复查。"
     )
     args_schema: ClassVar[Any] = QueryArgs
 
@@ -568,7 +596,14 @@ class TextToSqlQueryTool(BaseTool):
         except Exception as exc:
             return "查询执行失败：%s。请检查表名、字段名与语法。" % exc
 
-        return _format_rows(rows)
+        result = _format_rows(rows)
+        if len(rows) >= rows_limit:
+            result += (
+                "\n（结果已达 max_rows=%d 上限，后面可能还有行。"
+                "若要判断“哪些/全部/是否算错”，请用 COUNT / SUM(CASE WHEN) / GROUP BY "
+                "写一条聚合 SQL 一次得出结论，不要靠 LIMIT 分批翻页。）" % rows_limit
+            )
+        return result
 
     def _run(self, sql: str, max_rows: int = 20) -> str:  # type: ignore[override]
         return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"

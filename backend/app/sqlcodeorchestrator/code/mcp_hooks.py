@@ -161,7 +161,8 @@ def health_check(settings: Settings | None = None) -> bool:
     """
     try:
         cfg = settings or get_app_settings()
-        if not cfg.codereact_mcp_url.strip() or not cfg.codereact_token.strip():
+        # 容器部署可以不鉴权（CODEREACT_MCP_AUTH=off），此时只按端点判断可用性
+        if not cfg.codereact_mcp_url.strip():
             return False
         _probe(cfg)
     except Exception:

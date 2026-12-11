@@ -69,12 +69,14 @@ def get_milvus_config() -> dict[str, str]:
 def get_embedding_config() -> dict[str, Any]:
     """稠密向量配置：model / dim / base_url / api_key。
 
+    从 app/.env（经 Settings）读取，进程环境变量优先；
     维度必须与 Milvus collection 的 dense_vector 严格一致；
-    未配置 api_key 时向量层回退到本地哈希向量（仅保证可跑通）。
+    未配置 api_key/base_url 时向量层回退到本地哈希向量（仅保证可跑通）。
     """
+    settings = get_app_settings()
     return {
-        "model": os.getenv("EMBEDDING_MODEL", "bge-m3"),
-        "dim": int(os.getenv("EMBEDDING_DIM", "1024")),
-        "base_url": os.getenv("EMBEDDING_BASE_URL", ""),
-        "api_key": os.getenv("EMBEDDING_API_KEY", ""),
+        "model": settings.embedding_model,
+        "dim": settings.embedding_dim,
+        "base_url": settings.embedding_base_url,
+        "api_key": settings.embedding_api_key,
     }

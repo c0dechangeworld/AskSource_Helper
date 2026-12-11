@@ -1,7 +1,7 @@
 """TextToSQL 表描述文档 ORM 模型
 
 把目标业务库（默认 wms）的 Table Profile 落库到 asksource_helper 主库，
-替代 texttosql.service 里进程内的 600 秒内存缓存，使画像跨重启可用。
+替代 app/sqlcodeorchestrator/sql/service.py 里进程内的 600 秒内存缓存，使画像跨重启可用。
 
 使用 app 服务自己的 Base（与 auth 相互独立），迁移链见 backend/app/alembic/。
 画像数据来自目标库，本表只存「扫描结果」，不参与目标库的读写。

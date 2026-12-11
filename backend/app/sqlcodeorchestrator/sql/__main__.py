@@ -3,10 +3,10 @@
 用途：灌向量库前先落一份文件，方便人工检查与离线切分，不必起服务。
 
 用法（在 backend/ 目录下）：
-    python -m app.texttosql                      # 输出到 texttosql_wms.md
-    python -m app.texttosql -o docs/wms.md       # 指定输出文件
-    python -m app.texttosql --per-table          # 每张表一个文件
-    python -m app.texttosql --table po_order     # 只导一张表
+    python -m app.sqlcodeorchestrator.sql                      # 输出到 texttosql_wms.md
+    python -m app.sqlcodeorchestrator.sql -o docs/wms.md       # 指定输出文件
+    python -m app.sqlcodeorchestrator.sql --per-table          # 每张表一个文件
+    python -m app.sqlcodeorchestrator.sql --table po_order     # 只导一张表
 """
 
 from __future__ import annotations

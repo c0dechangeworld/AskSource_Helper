@@ -9,7 +9,7 @@
 - sparse_vector 交给 Milvus 内置 BM25 函数自动生成，写入时不显式提供。
 - 检索不在客户端融合：dense + BM25 交给服务端 hybrid_search + RRFRanker，
   任何一路失败都直接抛错，不做单路降级。
-- 这里不import texttosql.service，避免反向依赖；只吃纯数据。
+- 这里不 import sql/service.py，避免反向依赖；只吃纯数据。
 
 Milvus 版本要求：内置 BM25 需 2.5+；camelCase 索引参数用 pymilvus 3.x 的 IndexParams。
 """
@@ -231,9 +231,10 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     if cfg["api_key"] and cfg["base_url"]:
         from langchain_openai import OpenAIEmbeddings
 
+        # 不传 dimensions：硅基流动等 OpenAI 兼容服务对 bge-m3 会直接返回 400
+        # （"The parameter is invalid"）。维度由下面的 len(vector) != dim 校验兜底。
         embeddings = OpenAIEmbeddings(
             model=cfg["model"],
-            dimensions=dim,
             api_key=cfg["api_key"],
             base_url=cfg["base_url"],
             check_embedding_ctx_length=False,
