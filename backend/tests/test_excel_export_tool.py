@@ -19,7 +19,7 @@ import app.tools  # noqa: F401  导入即注册内置工具
 import app.tools.excel_export as excel_tool_module
 from app.graph import get_tool_spec, get_tools
 from app.tools.excel_export import ExcelExportTool
-from app.tools import texttosql as texttosql_tools
+from app.sqlcodeorchestrator.sql import tools as texttosql_tools
 
 
 @pytest.fixture(autouse=True)

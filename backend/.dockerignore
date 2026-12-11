@@ -1,0 +1,15 @@
+# 构建上下文是 backend/：排除虚拟环境、缓存与宿主机密钥。
+# 镜像里只放源码；所有配置一律走运行时环境变量。
+.venv/
+**/__pycache__/
+**/*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+var/
+exports/
+**/.env
+**/.env.*
+!**/.env.example

@@ -1,6 +1,6 @@
 """只读 SQL 校验：沙箱里的 `q()` 只放行单条 SELECT / WITH。
 
-这份实现是 app/tools/texttosql.py 里 `_strip_comments` / `_blank_literals` /
+这份实现是 app/sqlcodeorchestrator/sql/tools.py 里 `_strip_comments` / `_blank_literals` /
 `_validate_readonly` / `_wrap_sql` 的**有意副本**。理由见包 docstring：沙箱侧不能
 import app.*，所以哪怕逻辑一样也要留一份。改这里的规则时，记得同步那边的实现，
 否则「模型在对话里被拒、在沙箱里放行」这种裂缝会很难查。
@@ -40,7 +40,7 @@ _WRITE_KEYWORDS = (
     "infile",
 )
 # grant / revoke 不列进来：它们只可能出现在语句开头，而开头已被限定成 SELECT / WITH，
-# 列进来只会误伤 `grant_amount` 这类同名列（与 app/tools/texttosql.py 同一条结论）。
+# 列进来只会误伤 `grant_amount` 这类同名列（与 app/sqlcodeorchestrator/sql/tools.py 同一条结论）。
 # 这两份关键词表由 tests/test_codereact_parity.py 钉死一致，改任一边都会被测试拦下。
 # 这三个同时是 MySQL 字符串函数，后面紧跟 ( 时放行
 _FUNCTION_SAFE_KEYWORDS = frozenset({"insert", "replace", "truncate"})

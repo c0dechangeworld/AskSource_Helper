@@ -256,3 +256,12 @@ def test_bearer_token_check():
     assert server._token_ok("", "s3cret") is False
     assert server._token_ok("Bearer s3cret", "") is False
 
+
+def test_auth_disabled_env(monkeypatch):
+    for value in ("off", "0", "false", "no", "OFF"):
+        monkeypatch.setenv("CODEREACT_MCP_AUTH", value)
+        assert server._auth_disabled() is True
+    for value in ("1", "on", "", "true"):
+        monkeypatch.setenv("CODEREACT_MCP_AUTH", value)
+        assert server._auth_disabled() is False
+

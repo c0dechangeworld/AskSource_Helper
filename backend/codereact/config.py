@@ -1,6 +1,6 @@
 """目标库与沙箱运行配置：只读环境变量与 **codereact 自己的 .env**，不 import app.*
 
-为什么不复用 app.texttosql.config.get_target_url：
+为什么不复用 app.sqlcodeorchestrator.sql.config.get_target_url：
 那边的实现依赖 app.config（pydantic-settings）。一旦这里 import app，沙箱侧就与后端
 的配置结构绑死，后端重构会连带把 CodeReAct 拖坏。
 

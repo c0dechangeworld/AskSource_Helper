@@ -33,6 +33,8 @@ htmlcov/
 .env
 .env.*
 !.env.example
+# Docker 部署模板要入库（真实 .env.docker 仍被上面的 .env.* 忽略）
+!codereact/deploy/.env.docker.example
 
 # 运行时导出的 Excel（app/tools/excel_export.py 的落盘目录）
 exports/

@@ -21,7 +21,7 @@ from .context.router import router as context_router
 from .database import AsyncSessionLocal
 from .session.router import router as session_router
 from .settings.router import router as settings_router
-from .texttosql.router import router as texttosql_router
+from .sqlcodeorchestrator.sql.router import router as texttosql_router
 from .workspace.router import router as workspace_router
 
 logger = logging.getLogger(__name__)

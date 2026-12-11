@@ -1,0 +1,53 @@
+[[configurations]]
+id = "user:full-stack"
+name = "AskSource 全栈启动 (仅运行)"
+kind = "shell"
+command = "bash"
+args = ["start_all.sh"]
+cwd = "."
+
+[[configurations]]
+id = "user:asksource-全栈启动"
+name = "AskSource 全栈启动"
+kind = "python"
+command = ".venv/bin/python"
+args = ["scripts/debug_stack.py"]
+cwd = "backend"
+env = { PYTHONPATH = "$PROJECT_DIR$/backend" }
+debug-adapter = "debugpy"
+
+[[configurations]]
+id = "user:asksource-full-stack-run"
+name = "AskSource Full Stack (Run)"
+kind = "shell"
+command = "/bin/bash"
+args = ["start_all.sh"]
+params = { interpreter = "/bin/bash", mode = "file", path = "start_all.sh" }
+emulate-terminal = true
+
+[[configurations]]
+id = "user:backend-auth-8001-debug"
+name = "Backend Auth 8001 (Debug)"
+kind = "python"
+command = ".venv/bin/python"
+args = ["scripts/run_debug_service.py", "--app", "auth.main:app", "--host", "127.0.0.1", "--port", "8001"]
+cwd = "backend"
+env = { AUTH_HOST = "127.0.0.1", AUTH_PORT = "8001", AUTH_RELOAD = "0", PYTHONPATH = "$PROJECT_DIR$/backend" }
+debug-adapter = "debugpy"
+
+[[configurations]]
+id = "user:backend-main-8000-debug"
+name = "Backend Main 8000 (Debug)"
+kind = "python"
+command = ".venv/bin/python"
+args = ["scripts/run_debug_service.py", "--app", "app.main:app", "--host", "127.0.0.1", "--port", "8000"]
+cwd = "backend"
+env = { PYTHONPATH = "$PROJECT_DIR$/backend" }
+debug-adapter = "debugpy"
+
+[[configurations]]
+id = "user:backend-services-debug"
+name = "Backend Services (Debug)"
+kind = "compound"
+command = ""
+compound = ["user:backend-auth-8001-debug", "user:backend-main-8000-debug"]

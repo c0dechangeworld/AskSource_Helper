@@ -192,9 +192,12 @@ def test_astream_places_system_prompt_before_history():
     seen: dict[str, list] = {}
 
     class FakeCompiled:
-        async def astream_events(self, payload, *, version=None, context=None):
+        # config 是 ModelAgent.astream 现在必传的（recursion_limit / callbacks），
+        # 假图只要接住即可，本用例只关心 messages 的拼装顺序
+        async def astream_events(self, payload, *, version=None, context=None, config=None):
             seen["messages"] = payload["messages"]
             seen["context"] = context
+            seen["config"] = config
             if False:  # pragma: no cover - 保持 async generator 形状
                 yield {}
 

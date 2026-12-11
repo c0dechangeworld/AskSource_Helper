@@ -5,7 +5,7 @@
 
 ## 一、为什么现有 TextToSQL 工具不够
 
-现有四个工具（`backend/app/tools/texttosql.py`）是「问一次—看一段文本—再问一次」的单步模式，受三条硬约束：
+现有四个工具（`backend/app/sqlcodeorchestrator/sql/tools.py`）是「问一次—看一段文本—再问一次」的单步模式，受三条硬约束：
 
 | 约束 | 位置 | 影响 |
 |---|---|---|
@@ -105,7 +105,7 @@ CodeReAct 的差别：模型写代码做事，可以在一个沙箱里**分页�
 
 ## 四、安全与脱敏边界
 
-CodeReAct 需要读取 `cashier_record.target_account`、`data_consumer.phone`、`cashier_salary.user_name` 等原始字段，而现有 `texttosql_query` 依赖 `profiler.mask_value` 逐列脱敏（`backend/app/tools/texttosql.py` 的 `_cell` / `_format_rows`）。
+CodeReAct 需要读取 `cashier_record.target_account`、`data_consumer.phone`、`cashier_salary.user_name` 等原始字段，而现有 `texttosql_query` 依赖 `profiler.mask_value` 逐列脱敏（`backend/app/sqlcodeorchestrator/sql/tools.py` 的 `_cell` / `_format_rows`）。
 
 建议：
 
@@ -115,7 +115,7 @@ CodeReAct 需要读取 `cashier_record.target_account`、`data_consumer.phone`�
 - 执行器侧仍须复用 `_validate_readonly`，保持「只读、单库、语句超时」三条约束。
 
 实现侧的对应保障（与上面对着看）：
-- `runner.py` 的 `q()` 走 `codereact/sqlguard.validate_readonly`（与 `app/tools/texttosql.py` 的实现由 `tests/test_codereact_parity.py` 钉死一致）；
+- `runner.py` 的 `q()` 走 `codereact/sqlguard.validate_readonly`（与 `app/sqlcodeorchestrator/sql/tools.py` 的实现由 `tests/test_codereact_parity.py` 钉死一致）；
 - 回传文本统一过 `masking.redact_text`：列语义脱敏之外，数据库密码这类登记过的密钥一律替换成 `***`；
 - 沙箱默认禁止网络与子进程，文件只能写进本次产物目录、读不到 `.env`/私钥；
 - 结果走文件协议，用户代码往 stdout 写垃圾不会打坏整次运行。
@@ -197,20 +197,25 @@ agent 的 `texttosql_search_docs`（向量 + BM25 混合检索）完成，命中
 
 ### 与产品对话链路的关系
 
-产品链路统一走 MCP 客户端（没有 direct 直连分支），分工是「主 agent 下发任务书、代码代理闭环」：
+产品链路统一走 MCP 客户端（没有 direct 直连分支）。texttosql 与 codereact 已合成为一个
+Plan-ReAct 编排器（`backend/app/sqlcodeorchestrator/`，langgraph），主 agent 只看到一个
+`data_orchestrator` 工具：
 
-- 主 agent（`app/chat`）只做意图理解、任务下发（`analyze_data` 工具，任务书 = 目标/背景口径/期望产出）、
-  结果解释与追问；它不写代码、也看不到报错；
-- 代码代理（`app/codeagent`）持有「生成代码 → 沙箱执行 → 报错修复」的完整闭环
-  （`runner.run_task`，预算：模型 8 轮 / 执行 5 次 / 240 秒），修错过程不进主对话上下文，
-  只回一个信封（结论 / 结构化结果 / 产物 / 【待确认】问题）；
-- 代码代理的执行面是容器里的 MCP 端点（`app/codeagent/mcp_hooks.py` 当客户端连
+- 主 agent（`app/chat`）只做意图理解、下发「问题 + 已知口径 + 期望产出」、解释结论与追问；
+  它不写 SQL、不写代码，也看不到执行报错；
+- 编排器（`app/sqlcodeorchestrator`）先 `plan` 拆步骤，再逐步执行：口径明确的取数走 `sql` 节点
+  （texttosql 的四个工具成为该节点的工具箱），多步计算/算法/出表走 `code` 节点
+  （`app/sqlcodeorchestrator/code` 的 `run_task`：「写代码 → 沙箱执行 → 报错修复」闭环）；
+- 只在三种情况触发 `replan`：缺数据、逻辑反转（真实数据与前提相反）、报错超限；
+  每步成功只推进游标，不重新规划，避免 N 步 N 次额外模型调用；
+- 代码代理的执行面是容器里的 MCP 端点（`app/sqlcodeorchestrator/code/mcp_hooks.py` 当客户端连
   `CODEREACT_MCP_URL`）：`run_code` 取 `structuredContent` 记进信封、`content` 回给模型；
   每次工具调用新建一次 MCP 会话（握手开销远小于一次 SQL），不把半死会话留在进程里；
 - app 主进程**完全不 import `codereact` 包**：截断/排版/兜底打码规则是
-  `app/codeagent/rendering.py` 与 `masking.py` 里的逐字副本，由
+  `app/sqlcodeorchestrator/code/rendering.py` 与 `masking.py` 里的逐字副本，由
   `tests/test_codereact_parity.py` 与沙箱侧对照钉死（改一边忘另一边会被测试拦下）；
-- 语义不确定（口径/用哪张表）时子代理交回【待确认】问题，由主 agent 向用户追问，不替用户猜。
+- 语义不确定（口径/用哪张表）时子代理交回【待确认】问题，由编排器带入 `replan`，
+  最终由主 agent 向用户追问，不替用户猜。
 
 ### 观测（Langfuse）
 
@@ -223,6 +228,26 @@ agent 的 `texttosql_search_docs`（向量 + BM25 混合检索）完成，命中
 沙箱容器内部**不在**这条 trace 里：SQL 明细、子进程、产物内容发生在另一个进程，
 MCP 传输不携带 Langfuse 上下文。需要再往下钻时，得在容器里接 OTel 并把
 `traceparent` 透传进 MCP 请求头（当前未实现）。
+
+### 运行日志（本地 JSONL）
+
+每次 `data_orchestrator` 调用都会在 `backend/var/logs/sqlcodeorchestrator/` 下写一个
+`run-<时间>-<run_id>.jsonl`，逐行记录：
+
+- `run_start`：问题、口径、期望产出、session_id；
+- `node_start` / `node_end`：节点名 + 它看到的**完整 state** + 返回的 update + 耗时；
+- `node_error`：节点抛出的异常（业务失败仍走 `node_end` 的 update）；
+- `run_end`：最终完整 state + `stop_reason` / `replans` / 执行次数。
+
+目录按修改时间只保留最近 200 个文件；`SQLCODE_LOG=0` 关闭，`SQLCODE_LOG_DIR` 改目录
+（与 `backend/var/logs/codereact` 同根，部署时挂一个目录即可）。
+
+排查示例：
+
+```bash
+tail -f backend/var/logs/sqlcodeorchestrator/run-*.jsonl
+jq 'select(.node=="sql") | {seq, event, state: .state.plan}' <run 文件>
+```
 
 ### 容器部署（沙箱与 app 分进程 / 分容器）
 
@@ -247,8 +272,8 @@ codereact-mcp
 两种方式都不读 `backend/app/.env`：沙箱的库账号、token、监听地址与 app 服务是两套配置。
 
 app 主进程只配 `CODEREACT_MCP_URL=http://<容器地址>:8765/mcp` 与同一个
-`CODEREACT_TOKEN`；主进程不再需要 `pymysql` / `pandas`，建池时由
-`app/codeagent.available()` 握手 + 列工具探活，连不上就不挂 `analyze_data`。
+`CODEREACT_TOKEN`；主进程不再需要 `pymysql` / `pandas`。`data_orchestrator` 以目标库
+连通性决定是否挂载：沙箱端点不可达时 SQL 步骤仍可用，code 步会失败并进入重规划。
 
 | 端点 | 作用 |
 |---|---|
@@ -262,7 +287,7 @@ app 主进程只配 `CODEREACT_MCP_URL=http://<容器地址>:8765/mcp` 与同一
 
 会话与产物：
 
-- `session_id` 由 `ModelAgent.astream` 写进图上下文，经 `analyze_data → run_task → hooks`
+- `session_id` 由 `ModelAgent.astream` 写进图上下文，经 `data_orchestrator → code 节点 → run_task → hooks`
   作为 MCP 请求头 `X-CodeReAct-Session` 带到沙箱；每个 run 目录落盘 `.session` 记录归属，
   不依赖进程内会话字典；
 - app 侧 `GET /artifacts/download?session_id=&run_id=&name=` 先查 DB 会话归属，再比对

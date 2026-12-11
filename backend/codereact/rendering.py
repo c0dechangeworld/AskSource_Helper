@@ -3,7 +3,7 @@
 从 server.py 抽出：截断口径、排版、密钥兜底打码这些「给模型看的文本」规则只该
 有一份，MCP 的 content 与 structuredContent 才不会各说各话。
 
-app 侧（app/codeagent/rendering.py）有一份逐字副本：主进程不再 import codereact
+app 侧（app/sqlcodeorchestrator/code/rendering.py）有一份逐字副本：主进程不再 import codereact
 包，两边由 tests/test_codereact_parity.py 对照钉死，改这里要同步改那边。
 
 本模块遵守 codereact 包约定：不 import app.*，也不 import dataset（依赖 pymysql），

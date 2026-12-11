@@ -11,7 +11,7 @@
 分工：
 - config.py   目标库连接（只读 .env / 环境变量，不碰 app.config）
 - sqlguard.py 只读 SQL 校验 + LIMIT 兜底 + 标识符转义
-- masking.py  列语义脱敏（与 app/texttosql/profiler.py 保持同一套规则）
+- masking.py  列语义脱敏（与 app/sqlcodeorchestrator/sql/profiler.py 保持同一套规则）
 - dataset.py  同步只读取数（表清单 / 表结构 / 执行查询）
 - sandbox.py  子进程执行、超时、输出上限、产物目录
 - runner.py   子进程入口（被 sandbox.spawn 拉起，不直接被外部调用）

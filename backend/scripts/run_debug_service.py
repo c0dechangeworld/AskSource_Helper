@@ -9,7 +9,13 @@ import argparse
 import os
 import signal
 import subprocess
+import sys
 import time
+
+# 脚本以 `python scripts/run_debug_service.py` 启动时，sys.path[0] 是 scripts/，
+# backend/ 不在路径上，`app.main` / `auth.main` 会导入失败。不依赖 IDE 是否展开
+# PYTHONPATH 变量，这里直接补上。
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def find_listeners(port: int) -> list[int]:
@@ -40,7 +46,15 @@ def command_of(pid: int) -> str:
     return result.stdout.strip()
 
 
-def free_port_if_ours(port: int, app: str) -> None:
+def free_port_if_ours(port: int, app: str, extra_markers: tuple[str, ...] = ()) -> None:
+    """端口被本项目自己的进程占着就腾出来，别的程序占着则报错退出。
+
+    `app` 与本项目启动脚本名必须同时在命令行里才算「自己人」，避免误杀：
+      - 单服务调试：`python scripts/run_debug_service.py --app app.main:app`
+      - 全栈调试：`python scripts/debug_stack.py`（自身不含 app 名，另传 markers）
+      - start_all.sh 拉起的 uvicorn 子进程
+    """
+    markers = (app, *extra_markers)
     owners = find_listeners(port)
     if not owners:
         print(f"[runner] port {port} 空闲", flush=True)
@@ -48,8 +62,9 @@ def free_port_if_ours(port: int, app: str) -> None:
 
     for pid in owners:
         command = command_of(pid)
-        ours = app in command and (
-            "uvicorn" in command or "run_debug_service.py" in command
+        ours = any(m in command for m in markers) and any(
+            script in command
+            for script in ("uvicorn", "run_debug_service.py", "debug_stack.py")
         )
         print(f"[runner] port {port} occupied by pid={pid}: {command}", flush=True)
         if not ours:

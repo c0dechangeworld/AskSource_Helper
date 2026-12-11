@@ -12,11 +12,11 @@ import pytest
 from openpyxl import load_workbook
 
 from app import excel_export as app_excel
-from app.texttosql.profiler import _PERSON_COLS as APP_PERSON_COLS
-from app.texttosql.profiler import mask_value as app_mask_value
-from app.tools.texttosql import _WRITE_KEYWORDS as APP_WRITE_KEYWORDS
-from app.tools.texttosql import _validate_readonly as app_validate_readonly
-from app.tools.texttosql import _wrap_sql as app_wrap_sql
+from app.sqlcodeorchestrator.sql.profiler import _PERSON_COLS as APP_PERSON_COLS
+from app.sqlcodeorchestrator.sql.profiler import mask_value as app_mask_value
+from app.sqlcodeorchestrator.sql.tools import _WRITE_KEYWORDS as APP_WRITE_KEYWORDS
+from app.sqlcodeorchestrator.sql.tools import _validate_readonly as app_validate_readonly
+from app.sqlcodeorchestrator.sql.tools import _wrap_sql as app_wrap_sql
 from codereact import excelio as cr_excel
 from codereact import masking, rendering, service
 from codereact.masking import _PERSON_COLS as CR_PERSON_COLS
@@ -107,7 +107,7 @@ def test_registered_secret_is_redacted_everywhere():
 
 
 def test_app_text_masking_matches_sandbox():
-    from app.codeagent import masking as app_masking
+    from app.sqlcodeorchestrator.code import masking as app_masking
 
     for secret in ("ParitySecret42", "short"):
         masking.register_secret(secret)
@@ -123,7 +123,7 @@ def test_app_text_masking_matches_sandbox():
 
 
 def test_app_clip_and_size_formatting_match_sandbox():
-    from app.codeagent import rendering as app_rendering
+    from app.sqlcodeorchestrator.code import rendering as app_rendering
 
     text = "\n".join("第 %d 行数据 value=%d" % (i, i) for i in range(400))
     for limit in (10, 100, 6000, 20000):
@@ -148,7 +148,7 @@ RUN_TEXT_CASES = [
 
 
 def test_app_render_run_matches_sandbox():
-    from app.codeagent import rendering as app_rendering
+    from app.sqlcodeorchestrator.code import rendering as app_rendering
 
     for raw in RUN_TEXT_CASES:
         assert app_rendering.render_run(raw) == rendering.render_run(raw), raw

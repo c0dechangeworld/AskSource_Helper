@@ -14,7 +14,8 @@
 两种传输：
 - stdio（默认）：外部 MCP 客户端用 `codereact-mcp` 直接拉起，stdin/stdout 即传输层；
 - streamable HTTP（CODEREACT_MCP_TRANSPORT=streamable-http）：沙箱容器暴露 /mcp，
-  app 主进程当 MCP 客户端按 URL 连，Bearer token 由本进程校验。
+  app 主进程当 MCP 客户端按 URL 连；默认校验 Bearer token，容器部署可设
+  CODEREACT_MCP_AUTH=off 关闭鉴权，只靠映射端口限制访问。
   stdout 在 stdio 下是 JSON-RPC 帧，本模块禁止 print；日志一律写 stderr。
 
 工具返回 CallToolResult：content 是给模型看的渲染文本（外部客户端行为不变），
@@ -214,9 +215,17 @@ class _BearerAuthApp:
             _SESSION_ID.reset(reset)
 
 
+def _auth_disabled() -> bool:
+    """显式关闭 Bearer 校验：容器部署用 CODEREACT_MCP_AUTH=off，靠端口绑定做隔离。"""
+    return os.getenv("CODEREACT_MCP_AUTH", "1").strip().lower() in {"0", "false", "off", "no"}
+
+
 def _run_http() -> None:
     token = _expected_token()
-    if not token:
+    auth_disabled = _auth_disabled()
+    if auth_disabled:
+        logger.warning("CODEREACT_MCP_AUTH=off：/mcp 与 /health 不校验 Authorization，仅应绑定受控端口")
+    elif not token:
         raise SystemExit("必须设置 CODEREACT_TOKEN（与 app 侧 codereact_token 一致），拒绝无鉴权启动")
     host = os.getenv("CODEREACT_MCP_HOST", "127.0.0.1").strip() or "127.0.0.1"
     try:
@@ -233,7 +242,7 @@ def _run_http() -> None:
         host=host, streamable_http_path=path, stateless_http=True
     )
     logger.info("codereact MCP server 启动（streamable HTTP）：http://%s:%d%s", host, port, path)
-    uvicorn.run(_BearerAuthApp(app, token), host=host, port=port)
+    uvicorn.run(app if auth_disabled else _BearerAuthApp(app, token), host=host, port=port)
 
 
 def main() -> None:

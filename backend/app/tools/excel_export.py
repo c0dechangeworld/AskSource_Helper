@@ -34,7 +34,12 @@ from app.graph.tools import ToolCategory, register_tool
 
 # 同目录的私有函数：只读校验与 LIMIT 兜底必须和 texttosql_query 完全一致，
 # 复制一份迟早会漂（导出带了写语句、或上限规则不同，都比报错更糟）。
-from .texttosql import QUERY_TIMEOUT_SECONDS, _validate_readonly, _wrap_sql, fetch_rows
+from app.sqlcodeorchestrator.sql.tools import (
+    QUERY_TIMEOUT_SECONDS,
+    _validate_readonly,
+    _wrap_sql,
+    fetch_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,7 +181,7 @@ async def _table_from_sql(excel: Any, sql: str) -> tuple[Any, str]:
     与 texttosql_query 的唯一区别是行数上限和脱敏口径：导出要全量 + 保类型，
     所以这边不调用只给模型看的 _format_rows/mask_value。
     """
-    from app.texttosql.profiler import mask_for_export
+    from app.sqlcodeorchestrator.sql.profiler import mask_for_export
 
     statement = _validate_readonly(sql)  # 非只读直接 ValueError，由调用方转成文本
     statement = _wrap_sql(statement, EXPORT_ROW_LIMIT, hard_limit=EXPORT_ROW_LIMIT)

@@ -11,9 +11,9 @@ from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
-import app.texttosql.profiler as profiler
-from app.texttosql.render import render_database, render_table
-from app.texttosql.schemas import (
+import app.sqlcodeorchestrator.sql.profiler as profiler
+from app.sqlcodeorchestrator.sql.render import render_database, render_table
+from app.sqlcodeorchestrator.sql.schemas import (
     ColumnProfile,
     DatabaseProfile,
     RelationProfile,
@@ -272,7 +272,7 @@ def test_schema_fingerprint_keeps_null_and_empty_default_distinct():
 
 
 def test_diff_columns_reports_added_removed_and_type_changed():
-    from app.texttosql.service import diff_columns
+    from app.sqlcodeorchestrator.sql.service import diff_columns
 
     old = [
         {"name": "id", "data_type": "bigint", "comment": "主键"},
@@ -290,7 +290,7 @@ def test_diff_columns_reports_added_removed_and_type_changed():
 
 
 def test_diff_columns_new_table_has_empty_structure():
-    from app.texttosql.service import _empty_diff
+    from app.sqlcodeorchestrator.sql.service import _empty_diff
 
     empty = _empty_diff()
     assert empty == {
@@ -302,7 +302,7 @@ def test_diff_columns_new_table_has_empty_structure():
 
 
 def test_chunk_text_splits_overlong_single_line():
-    from app.texttosql import vector_index
+    from app.sqlcodeorchestrator.sql import vector_index
 
     chunks = vector_index.chunk_text("A" * 5000)
     assert len(chunks) > 1
@@ -310,7 +310,7 @@ def test_chunk_text_splits_overlong_single_line():
 
 
 def test_build_documents_truncates_by_utf8_bytes():
-    from app.texttosql import vector_index
+    from app.sqlcodeorchestrator.sql import vector_index
 
     docs = vector_index.build_documents(
         "wms",
@@ -332,7 +332,7 @@ def test_build_documents_truncates_by_utf8_bytes():
 
 
 def test_content_hash_changes_with_text_and_embedding():
-    from app.texttosql.service import _content_hash
+    from app.sqlcodeorchestrator.sql.service import _content_hash
 
     profile = _profile()
     assert _content_hash(profile, "bge-m3/1024") == _content_hash(profile, "bge-m3/1024")

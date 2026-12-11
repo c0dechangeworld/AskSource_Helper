@@ -48,11 +48,19 @@ class Settings(BaseSettings):
     # 沙箱跑在独立容器里，只暴露 MCP 端点；主进程当 MCP 客户端，
     # 不装 pandas/pymysql 这类只在沙箱里用的重依赖。
     codereact_mcp_url: str = "http://127.0.0.1:8765/mcp"
-    # 必须与容器侧 CODEREACT_TOKEN 一致：服务端拒绝无鉴权启动
+    # 留空表示不发 Authorization；容器部署关闭鉴权（CODEREACT_MCP_AUTH=off）时保持为空
     codereact_token: str = ""
     # 共享产物卷在 app 侧的挂载点（沙箱侧对应 CODEREACT_ARTIFACT_DIR）；
     # 空 = <backend>/var/codereact，与沙箱默认值一致，便于同机开发
     codereact_artifact_dir: str = ""
+
+    # ---- Text-to-SQL 向量层（OpenAI 兼容 Embedding）----
+    # 走 Settings 而非裸 os.getenv，是为了让 app/.env 的配置真正生效
+    # （pydantic-settings 读 .env 但不注入 os.environ）；进程环境变量优先级更高。
+    embedding_model: str = "bge-m3"
+    embedding_dim: int = 1024
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
 
 
 @lru_cache

@@ -63,7 +63,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # 导入 app.tools 这个包 = 注册全部内置工具（各模块的 @register_tool 在导入期执行）。
 # 只调 get_tools() 不会触发注册，漏掉这行的症状是「工具默默消失了」且不报错。
 import app.tools  # noqa: F401
-from app.codeagent import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
+from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
 from app.graph import get_tool_spec, get_tools, tool_is_available
 from app.graph.stream_protocol import (
     ev_citations,
@@ -86,15 +86,21 @@ logger = logging.getLogger(__name__)
 DEFAULT_SYSTEM_PROMPT = (
     "你是 AskSource 助手。回答要简洁、直接；"
     "需要外部信息或执行操作时优先调用已提供的工具，不要编造结果。"
-    "表名或字段不确定时先用 texttosql_search_docs 混合检索定位，把命中的表名/字段写进 "
-    "analyze_data 的 background——子代理没有混合检索工具，也看不到本轮对话。"
+    "需要查数、对账、算指标或出表时，调用 data_orchestrator：把业务问题和已知口径"
+    "（表名、字段、时间范围、含税与否、用户原话限定）写进 question / context，"
+    "由它规划并执行 SQL 或代码步骤，不要自己拼 SQL、也不要自己写代码。"
     "引用只在正文里用 [n] 标注，不要在末尾另列“参考来源”清单，界面会单独展示。"
+    "编排器返回的【待确认】问题必须先问用户，不要替用户做业务假设；"
+    "产物下载链接必须原样写进回答，不要改写或省略。"
     "用户明确说“记住/别忘了/我偏好…”或纠正你的说法时，调用 save_memory / update_memory；"
     "需要确认过去说过但当前上下文没有的信息时，调用 search_memory。"
 )
 
 # tool_end.preview 的截断长度：够前端 tooltip/展开区用，又不会把整页搜索原文推过网络
 PREVIEW_CHARS = 400
+
+# ReAct 图的步数上限：LangChain 默认 25，复杂取数问题（多轮工具调用）容易撞到并直接报错。
+AGENT_RECURSION_LIMIT = 60
 
 
 def _text_of(content: Any) -> str:
@@ -197,10 +203,22 @@ def count_tool_calls_this_turn(messages: Sequence[Any]) -> dict[str, int]:
             break
 
     counts: dict[str, int] = {}
+    call_ids: set[str] = set()
     for message in messages[start:]:
         for call in getattr(message, "tool_calls", None) or []:
             name = call.get("name", "") if isinstance(call, dict) else getattr(call, "name", "")
             if name:
+                counts[name] = counts.get(name, 0) + 1
+            cid = call.get("id", "") if isinstance(call, dict) else getattr(call, "id", "")
+            if cid:
+                call_ids.add(cid)
+    # 兜底：某些上游把 tool_calls 放在 additional_kwargs 里，没被归一化到 AIMessage.tool_calls；
+    # 这时按 ToolMessage 的工具名补计，避免 max_calls 形同虚设。
+    for message in messages[start:]:
+        if isinstance(message, ToolMessage):
+            cid = getattr(message, "tool_call_id", "")
+            name = getattr(message, "name", "") or ""
+            if name and cid not in call_ids:
                 counts[name] = counts.get(name, 0) + 1
     return counts
 
@@ -474,11 +492,11 @@ class ModelAgent:
         thinking 走 context 交给图里的中间件：True 且该行支持深度思考时才换成深度态模型
         （实测 astream_events 的 context kwarg 原样到达 request.runtime.context）。
         tool_names 同理：None=模型池全部工具，[]=禁用所有工具，列表=只给白名单。
-        CODE_MODEL_CONTEXT_KEY 同理：带上本轮代码代理该用的模型实例，由 analyze_data
-        工具经 ToolRuntime 读出（见 app.codeagent）。
+        CODE_MODEL_CONTEXT_KEY 同理：带上本轮编排器与代码代理该用的模型实例，由
+        data_orchestrator 工具经 ToolRuntime 读出（见 app.sqlcodeorchestrator.code）。
 
-        session_id 另经图上下文交给 analyze_data（CODE_SESSION_CONTEXT_KEY），用于沙箱
-        产物按会话隔离与下载归属校验；user_id 仍只用于观测。启用 Langfuse 时两者写进
+        session_id 另经图上下文交给 data_orchestrator（CODE_SESSION_CONTEXT_KEY），
+        再传到 code 节点的 sandbox，用于产物按会话隔离与下载归属校验；user_id 仍只用于观测。启用 Langfuse 时两者写进
         config.metadata 的 langfuse_session_id / langfuse_user_id。它们都不进提示词。
 
         reasoning 是思考增量（只在深度档出现），来自 ReasoningChatOpenAI 接住的
@@ -520,7 +538,7 @@ class ModelAgent:
         # 模型调用（含中间件换模型后的深度态那份），又不影响图本身的复用。
         use_thinking = self.effective_thinking(thinking)
         # 代码代理的模型跟随本轮思考档位：深度档下子代理也用深度态那份。
-        # 经图上下文交给 analyze_data 工具（ToolRuntime 注入），不进提示词。
+        # 经图上下文交给 data_orchestrator 工具（ToolRuntime 注入），不进提示词。
         # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有 chat_model
         thinking_model = getattr(self, "thinking_model", None)
         code_model = (
@@ -538,9 +556,10 @@ class ModelAgent:
             },
         }
         # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有这个属性
+        config: dict[str, Any] = {"recursion_limit": AGENT_RECURSION_LIMIT}
         langfuse_handler = getattr(self, "langfuse_handler", None)
         if langfuse_handler is not None:
-            config: dict[str, Any] = {"callbacks": [langfuse_handler]}
+            config["callbacks"] = [langfuse_handler]
             # Langfuse 只认 metadata 里的 langfuse_* 保留键（见 SDK 的
             # _parse_langfuse_trace_attributes），其余键原样挂到 trace 上作自定义属性。
             # 只放非空值：None 会变成字符串 "None"，反而污染按用户/会话的过滤。
@@ -550,7 +569,7 @@ class ModelAgent:
             if user_id is not None:
                 metadata["langfuse_user_id"] = str(user_id)
             config["metadata"] = metadata
-            astream_kwargs["config"] = config
+        astream_kwargs["config"] = config
         async for ev in self.agent.astream_events({"messages": messages}, **astream_kwargs):
             kind = ev["event"]
 

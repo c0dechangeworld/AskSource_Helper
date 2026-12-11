@@ -132,7 +132,7 @@ def run_code(
     """执行一段代码并收集结果；任何失败都变成结果里的字段，绝不抛异常。
 
     不抛异常是硬要求：调用链上连着 MCP 与 ReAct 图，抛出去会作废整轮回答
-    （与 app/tools/texttosql.py 顶部那条约定是同一条规矩）。
+    （与 app/sqlcodeorchestrator/sql/tools.py 顶部那条约定是同一条规矩）。
 
     session_id：远端服务按会话隔离产物视图；不传时沿用「本进程 = 一个会话」。
     """

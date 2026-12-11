@@ -10,8 +10,8 @@
 import pytest
 
 from app.graph import get_tool_spec, get_tools, list_tool_specs
-from app.tools import texttosql as texttosql_tools
-from app.tools.texttosql import (
+from app.sqlcodeorchestrator.sql import tools as texttosql_tools
+from app.sqlcodeorchestrator.sql.tools import (
     TextToSqlDescribeTableTool,
     TextToSqlListTablesTool,
     TextToSqlQueryTool,
@@ -20,7 +20,7 @@ from app.tools.texttosql import (
     _validate_readonly,
     _wrap_sql,
 )
-from app.texttosql.vector_index import _merge_table_chunks, _rrf_fuse
+from app.sqlcodeorchestrator.sql.vector_index import _merge_table_chunks, _rrf_fuse
 
 TOOL_NAMES = {
     "texttosql_list_tables",
@@ -42,16 +42,24 @@ def test_texttosql_tools_are_registered_without_leaking_injected_fields():
         assert spec.category == "data"
         assert spec.icon and spec.example
 
-    tool = next(t for t in get_tools() if t.name == "texttosql_describe_table")
+    # 这四个工具只作为编排器 sql 节点的工具箱，默认不挂给主 agent（enabled_by_default=False），
+    # 所以这里按名字显式取实例，验证的是注册与 schema，不是自动挂载。
+    tool = next(
+        t for t in get_tools(names=["texttosql_describe_table", "texttosql_query"])
+        if t.name == "texttosql_describe_table"
+    )
     assert set(tool.args) == {"table"}
-    query_tool = next(t for t in get_tools() if t.name == "texttosql_query")
+    query_tool = next(
+        t for t in get_tools(names=["texttosql_describe_table", "texttosql_query"])
+        if t.name == "texttosql_query"
+    )
     assert set(query_tool.args) == {"sql", "max_rows"}
 
 
 def test_texttosql_tools_report_their_own_classes():
-    names = {t.name for t in get_tools(tags=["texttosql"])}
+    names = {t.name for t in get_tools(tags=["texttosql"], include_disabled=True)}
     assert names == TOOL_NAMES
-    for tool in get_tools(tags=["texttosql"]):
+    for tool in get_tools(tags=["texttosql"], include_disabled=True):
         assert tool.description and tool.args_schema is not None
 
 

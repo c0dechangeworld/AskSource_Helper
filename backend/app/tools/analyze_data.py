@@ -2,11 +2,11 @@
 
 分工（docs/wms-codereact-scenarios.md §五）：
 - 主 agent 只做意图理解 → 写任务书（目标/背景口径/期望产出）→ 解释结论与追问；
-- 「生成代码 → 沙箱执行 → 报错修复」的闭环全部关在 app/codeagent 里（runner.run_task），
+- 「生成代码 → 沙箱执行 → 报错修复」的闭环全部关在 app/sqlcodeorchestrator/code 里（runner.run_task），
   修错过程不进主对话上下文，这里只回一个信封（结论/结构化结果/产物/待确认问题）。
 
 模型与观测回调经 ToolRuntime 注入：本轮用哪个模型由 ModelAgent.astream 写进图上下文
-（app.codeagent.CODE_MODEL_CONTEXT_KEY），本工具从 runtime.context 读出后交给
+（app.sqlcodeorchestrator.code.CODE_MODEL_CONTEXT_KEY），本工具从 runtime.context 读出后交给
 run_task，避免工具在构造期绑定任何运行时依赖（模型池要求工具是无参单例）。
 """
 
@@ -20,7 +20,7 @@ from langchain_core.tools import BaseTool
 from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.codeagent import (
+from app.sqlcodeorchestrator.code import (
     CODE_MODEL_CONTEXT_KEY,
     CODE_SESSION_CONTEXT_KEY,
     available as code_agent_available,
@@ -58,6 +58,9 @@ class AnalyzeDataArgs(BaseModel):
     icon="code",
     label="数据分析",
     max_calls=2,
+    # 已被 data_orchestrator 取代（code 节点直接复用 codeagent.run_task），
+    # 保留注册只为兼容旧调用与测试，不再自动挂给主 agent。
+    enabled_by_default=False,
     example=(
         'analyze_data(goal="近 6 个月各店铺销售额与环比", '
         'background="表 po_order / dim_shop（texttosql_search_docs 命中）；'

@@ -1,6 +1,6 @@
 # CodeReAct 沙箱镜像：以 MCP streamable HTTP 对外提供三个工具。
-# 构建上下文必须是 backend/（本文件所在目录的父目录）：
-#   docker build -f codereact/Dockerfile -t codereact-mcp ..
+# 构建上下文必须是 backend/（本文件上两级），在 backend/ 下执行：
+#   docker build -f codereact/deploy/Dockerfile -t codereact-mcp .
 FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \

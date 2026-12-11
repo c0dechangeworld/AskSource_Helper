@@ -7,7 +7,7 @@
 1. dataset.describe_table 的样例行 —— 与 app 侧 Table Profile 的口径一致；
 2. sandbox 回传给模型的文本 —— 对输出文本再过一遍手机号/邮箱/长数字的兜底打码。
 
-规则与 app/texttosql/profiler.py 保持一致（同样是有意副本）：列名命中即打码，
+规则与 app/sqlcodeorchestrator/sql/profiler.py 保持一致（同样是有意副本）：列名命中即打码，
 手机号留前后段、邮箱留域名、地址截到 6 字、人名留首字。
 """
 

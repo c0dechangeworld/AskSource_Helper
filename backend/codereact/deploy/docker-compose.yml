@@ -1,0 +1,61 @@
+# CodeReAct 沙箱单容器部署
+# 用法（在本文件所在目录 backend/codereact/deploy/ 下执行）：
+#   cp .env.docker.example .env.docker   # 按需修改
+#   docker compose --env-file .env.docker up -d --build
+#
+# 只部署沙箱；app/auth 在宿主机运行，通过映射端口与共享产物目录对接。
+# 沙箱不鉴权（CODEREACT_MCP_AUTH=off），访问边界就是下面的宿主机端口。
+
+services:
+  codereact:
+    build:
+      context: ../..
+      dockerfile: codereact/deploy/Dockerfile
+    image: asksource-codereact:local
+    container_name: codereact-sandbox
+    restart: unless-stopped
+    init: true
+    # Linux 下改成 `id -u`/`id -g`，否则写不进宿主机的产物目录；macOS 保持默认即可
+    user: "${CODEREACT_RUN_UID:-10001}:${CODEREACT_RUN_GID:-10001}"
+    # 覆盖镜像 ENTRYPOINT：日志追加到宿主目录；exec 保证信号仍直达服务进程
+    entrypoint:
+      - /bin/sh
+      - -c
+      - exec codereact-mcp >> /var/log/codereact/server.log 2>&1
+    environment:
+      CODEREACT_MCP_TRANSPORT: streamable-http
+      CODEREACT_MCP_HOST: 0.0.0.0
+      CODEREACT_MCP_PORT: "8765"
+      CODEREACT_MCP_PATH: /mcp
+      CODEREACT_MCP_MAX_CONCURRENCY: "4"
+      CODEREACT_MCP_AUTH: "off"
+      CODEREACT_ARTIFACT_DIR: /var/codereact
+      CODEREACT_DATABASE_URL: ${CODEREACT_DATABASE_URL:?必须设置 CODEREACT_DATABASE_URL}
+      CODEREACT_RETENTION_HOURS: "24"
+      CODEREACT_MAX_RUNS: "100"
+    volumes:
+      # 与宿主 app 的默认产物目录（backend/var/codereact）指向同一个位置
+      - ${CODEREACT_ARTIFACT_HOST_DIR:-../../var/codereact}:/var/codereact
+      # 日志落到宿主目录，便于直接 tail / 收集
+      - ${CODEREACT_LOG_HOST_DIR:-../../var/logs/codereact}:/var/log/codereact
+    ports:
+      # 唯一入口：默认只绑回环；需要外部客户端访问时把 CODEREACT_HOST_BIND 改成 0.0.0.0 并配防火墙
+      - "${CODEREACT_HOST_BIND:-127.0.0.1}:${CODEREACT_HOST_PORT:-8765}:8765"
+    tmpfs:
+      - /tmp:size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    mem_limit: 4g
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          python -c "import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s

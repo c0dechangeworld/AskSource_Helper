@@ -14,9 +14,9 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.runnables import RunnableConfig
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from app.codeagent import CODE_MODEL_CONTEXT_KEY
-from app.codeagent.runner import CodeAgentResult, render_result, run_task
-from app.codeagent.tools import CodeAgentHooks, CodeAgentOutput, ToolSpec, build_tools
+from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY
+from app.sqlcodeorchestrator.code.runner import CodeAgentResult, render_result, run_task
+from app.sqlcodeorchestrator.code.tools import CodeAgentHooks, CodeAgentOutput, ToolSpec, build_tools
 from codereact.sandbox import RunResult
 
 # ---------------------------------------------------------------- 测试桩
@@ -115,7 +115,7 @@ def _hooks(sandbox: _FakeSandbox, rendered: str = "") -> CodeAgentHooks:
 
 def _patch_hooks(monkeypatch, sandbox: _FakeSandbox) -> None:
     """把执行面换成脚本化沙箱：run_task 内部固定走 default_hooks，测试只从这里注入"""
-    import app.codeagent.runner as runner_module
+    import app.sqlcodeorchestrator.code.runner as runner_module
 
     hooks = _hooks(sandbox)
     monkeypatch.setattr(runner_module, "default_hooks", lambda session_id=None: hooks)
@@ -254,7 +254,7 @@ def test_helper_calls_are_counted(monkeypatch):
 
 
 def test_render_result_redacts_registered_secrets():
-    from app.codeagent import masking
+    from app.sqlcodeorchestrator.code import masking
 
     masking.register_secret("TopSecret999")
     result = CodeAgentResult(
@@ -398,7 +398,7 @@ def test_model_agent_puts_code_model_into_context(monkeypatch):
 def test_model_agent_puts_session_id_into_context(monkeypatch):
     """会话 id 要进图上下文，供 analyze_data 传给沙箱做产物隔离"""
     from app.chat import chat_manager as chat_manager_module
-    from app.codeagent import CODE_SESSION_CONTEXT_KEY
+    from app.sqlcodeorchestrator.code import CODE_SESSION_CONTEXT_KEY
 
     monkeypatch.setattr(
         chat_manager_module, "build_model", lambda *a, **kw: _TaggedModel(tag="x")
@@ -455,7 +455,7 @@ def test_resolve_artifact_checks_session_marker_and_blocks_traversal(tmp_path):
 
 
 def test_run_task_passes_session_id_and_uses_remote_render(monkeypatch):
-    import app.codeagent.runner as runner_module
+    import app.sqlcodeorchestrator.code.runner as runner_module
 
     captured = {}
 
@@ -480,7 +480,7 @@ def test_run_task_traces_tool_calls_with_session_metadata(monkeypatch):
     """工具调用要带观测配置：callbacks 原样透传，metadata 带会话与第几次执行"""
     from langchain_core.tools import tool
 
-    import app.codeagent.runner as runner_module
+    import app.sqlcodeorchestrator.code.runner as runner_module
 
     seen: list[dict] = []
 
@@ -523,7 +523,7 @@ def test_run_task_traces_tool_calls_with_session_metadata(monkeypatch):
 
 
 def test_analyze_data_passes_session_id_through_to_download_link(monkeypatch):
-    from app.codeagent import CODE_SESSION_CONTEXT_KEY
+    from app.sqlcodeorchestrator.code import CODE_SESSION_CONTEXT_KEY
 
     captured = {}
 
@@ -560,7 +560,7 @@ def test_analyze_data_passes_session_id_through_to_download_link(monkeypatch):
 
 def test_mcp_hooks_discover_tools_and_call(monkeypatch):
     """工具面来自 list_tools：调用方只按名字调，会话与鉴权走请求头"""
-    from app.codeagent import mcp_hooks
+    from app.sqlcodeorchestrator.code import mcp_hooks
     from app.config import Settings
 
     seen: list[tuple] = []
@@ -595,7 +595,7 @@ def test_mcp_hooks_discover_tools_and_call(monkeypatch):
 
 def test_mcp_hooks_reject_missing_structured_result(monkeypatch):
     """run 类工具只回文本、没有 structuredContent 时按失败处理，不拿渲染文本去猜结果"""
-    from app.codeagent import mcp_hooks
+    from app.sqlcodeorchestrator.code import mcp_hooks
     from app.config import Settings
 
     monkeypatch.setattr(mcp_hooks, "_discover", lambda cfg: (_RUN_SPEC,))
@@ -643,11 +643,10 @@ def test_build_tools_follows_discovered_schema():
 
 
 def test_mcp_health_check_requires_endpoint_and_swallows_errors(monkeypatch):
-    from app.codeagent import mcp_hooks
+    from app.sqlcodeorchestrator.code import mcp_hooks
     from app.config import Settings
 
     assert mcp_hooks.health_check(Settings(codereact_mcp_url="", codereact_token="tk")) is False
-    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="")) is False
 
     called: dict = {}
 
@@ -655,8 +654,10 @@ def test_mcp_health_check_requires_endpoint_and_swallows_errors(monkeypatch):
         called["url"] = cfg.codereact_mcp_url
 
     monkeypatch.setattr(mcp_hooks, "_probe", fake_probe)
-    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="tk")) is True
+    # 无 token 也允许探活：容器部署关闭鉴权后 app 仍要能挂上工具
+    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="")) is True
     assert called["url"] == "http://x/mcp"
+    assert mcp_hooks.health_check(Settings(codereact_mcp_url="http://x/mcp", codereact_token="tk")) is True
 
     def boom(cfg):
         raise RuntimeError("连不上")
