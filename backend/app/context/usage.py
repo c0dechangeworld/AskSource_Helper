@@ -23,7 +23,8 @@ async def get_context_usage(
     手动压缩会清掉旧 turn 的 last_*，因此压缩后到下一轮 usage 写入前走估算。
     """
     rows = await session_service.load_unsummarized_messages(db, session_id)
-    estimated = count_context_tokens(rows)
+    # 计数只读，转 list 是为了对齐函数签名（Sequence 与 list 变化不影响结果）
+    estimated = count_context_tokens(list(rows))
 
     # 生效的 system prompt 也占窗口：与 chat.service 的解析口径一致（默认 chat，
     # agent 未配/无 prompt 时回落到代码默认值）。

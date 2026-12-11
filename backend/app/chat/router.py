@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import json
 from collections.abc import AsyncIterator
-from typing import Any
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -25,8 +24,23 @@ router = APIRouter(tags=["chat"])
 
 KEEPALIVE_IDLE = 15.0
 
-# 队列里的特殊载荷
-_END = object()
+
+class _End:
+    """队列结束标记：用类而不用裸 object，队列元素类型才能收窄成 str。"""
+
+    __slots__ = ()
+
+
+class _Failure:
+    """上游异常载荷：交给消费侧原样抛出，避免异常无人接收。"""
+
+    __slots__ = ("exc",)
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+
+_END = _End()
 
 
 def _sse(event: dict) -> str:
@@ -43,7 +57,7 @@ async def _with_keepalive(frames: AsyncIterator[str], idle: float = KEEPALIVE_ID
     不做心跳的话，首字之前的漫长静默会被 nginx 一类代理按 proxy_read_timeout
     （默认 60s）判定为死连接而掐断，表现为「大模型聊到一半突然断」。
     """
-    queue: asyncio.Queue[Any] = asyncio.Queue()
+    queue: asyncio.Queue[str | _End | _Failure] = asyncio.Queue()
 
     async def pump() -> None:
         try:
@@ -52,7 +66,7 @@ async def _with_keepalive(frames: AsyncIterator[str], idle: float = KEEPALIVE_ID
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # 原样交给消费侧抛出，避免异常无人接收
-            await queue.put(("error", exc))
+            await queue.put(_Failure(exc))
             return
         await queue.put(_END)
 
@@ -64,10 +78,10 @@ async def _with_keepalive(frames: AsyncIterator[str], idle: float = KEEPALIVE_ID
             except asyncio.TimeoutError:
                 yield ": keepalive\n\n"
                 continue
-            if item is _END:
+            if isinstance(item, _End):
                 break
-            if isinstance(item, tuple) and item[0] == "error":
-                raise item[1]
+            if isinstance(item, _Failure):
+                raise item.exc
             yield item
     finally:
         if not task.done():

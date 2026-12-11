@@ -17,7 +17,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
@@ -173,9 +173,11 @@ def _trace_config(callbacks: Any, session_id: str | None) -> RunnableConfig:
 
 def _tool_config(run_config: RunnableConfig, name: str, attempt: int) -> RunnableConfig:
     """在共用配置上补工具维度：span 名字已经是工具名，metadata 用于按次检索。"""
-    config: RunnableConfig = {
-        key: value for key, value in run_config.items() if key != "metadata"
-    }
+    # dict 推导只能得到 dict[str, object]，RunnableConfig 是 TypedDict：
+    # 键原样来自 run_config 且只剔掉 metadata，这里的 cast 是类型层收窄，不改行为。
+    config = cast(
+        RunnableConfig, {key: value for key, value in run_config.items() if key != "metadata"}
+    )
     metadata = dict(run_config.get("metadata") or {})
     metadata["code_agent_tool"] = name
     metadata["code_agent_attempt"] = attempt

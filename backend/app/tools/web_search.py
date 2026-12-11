@@ -10,7 +10,7 @@
 """
 
 from collections.abc import Sequence
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Literal
 
 from langchain_core.tools import BaseTool, InjectedToolCallId
 from langgraph.prebuilt.tool_node import InjectedState
@@ -103,7 +103,7 @@ class WebSearchTool(BaseTool):
     )
     args_schema: ClassVar[Any] = WebSearchArgs
     # 正文给模型，引用给前端
-    response_format: str = "content_and_artifact"
+    response_format: Literal["content", "content_and_artifact"] = "content_and_artifact"
 
     @classmethod
     def available(cls) -> bool:

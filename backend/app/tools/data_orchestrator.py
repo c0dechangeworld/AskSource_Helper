@@ -21,6 +21,7 @@ from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
+from app.graph.runtime_context import ChatRuntimeContext
 from app.graph.tools import ToolCategory, register_tool
 from app.sqlcodeorchestrator import build_deps, render_result, run_orchestrator
 from app.sqlcodeorchestrator.sql.tools import target_database_available
@@ -46,7 +47,9 @@ class DataOrchestratorArgs(BaseModel):
         default="",
         description="期望产出，如「结论+分月汇总 xlsx」；默认「结论与关键数字」",
     )
-    runtime: ToolRuntime = Field(default=None)
+    # 注入参数：注解必须是裸 ToolRuntime 泛型（联合类型会让注入探测失效、runtime 跑到模型
+    # schema 里），默认 None 只是 ToolNode 注入前的占位。
+    runtime: ToolRuntime[ChatRuntimeContext, Any] = Field(default=None)  # pyright: ignore[reportAssignmentType]
 
 
 @register_tool(

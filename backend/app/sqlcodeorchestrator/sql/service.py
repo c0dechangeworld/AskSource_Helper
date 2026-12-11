@@ -127,8 +127,18 @@ def diff_columns(
     old: list[dict[str, Any]], new: list[dict[str, Any]]
 ) -> dict[str, Any]:
     """比对两份列定义，返回变更明细（增量同步 Milvus 与提示用）。"""
-    old_map = {c.get("name"): c for c in old}
-    new_map = {c.get("name"): c for c in new}
+
+    def by_name(columns: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """按列名建索引；没有名字的行（画像残缺）跳过，免得 None 混进差集。"""
+        out: dict[str, dict[str, Any]] = {}
+        for column in columns:
+            name = column.get("name")
+            if isinstance(name, str) and name:
+                out[name] = column
+        return out
+
+    old_map = by_name(old)
+    new_map = by_name(new)
     common = set(old_map) & set(new_map)
     return {
         "added": sorted(set(new_map) - set(old_map)),

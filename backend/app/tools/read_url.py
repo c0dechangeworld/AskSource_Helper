@@ -9,7 +9,7 @@
 
 import re
 from collections.abc import Sequence
-from typing import Annotated, Any, ClassVar
+from typing import Annotated, Any, ClassVar, Literal
 from urllib.parse import unquote, urlparse
 
 from langchain_core.tools import BaseTool, InjectedToolCallId
@@ -114,7 +114,7 @@ class ReadUrlTool(BaseTool):
         "返回内容带同样的编号 [n]，引用方式与搜索结果一致。"
     )
     args_schema: ClassVar[Any] = ReadUrlArgs
-    response_format: str = "content_and_artifact"
+    response_format: Literal["content", "content_and_artifact"] = "content_and_artifact"
 
     @classmethod
     def available(cls) -> bool:

@@ -73,7 +73,12 @@ async def _call_tool(
     session_id: str = "",
 ) -> Any:
     from mcp import Client
-    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    # create_mcp_http_client 由 streamable_http 转手导出（该模块没有 __all__），
+    # 运行时可用；Pyright 只认显式 re-export，故在此按行忽略。
+    from mcp.client.streamable_http import (
+        create_mcp_http_client,  # pyright: ignore[reportPrivateImportUsage]
+        streamable_http_client,
+    )
 
     headers = _headers(settings, session_id)
     async with create_mcp_http_client(headers=headers) as http_client:
@@ -84,7 +89,12 @@ async def _call_tool(
 
 async def _list_tools(settings: Settings) -> Any:
     from mcp import Client
-    from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+    # create_mcp_http_client 由 streamable_http 转手导出（该模块没有 __all__），
+    # 运行时可用；Pyright 只认显式 re-export，故在此按行忽略。
+    from mcp.client.streamable_http import (
+        create_mcp_http_client,  # pyright: ignore[reportPrivateImportUsage]
+        streamable_http_client,
+    )
 
     async with create_mcp_http_client(headers=_headers(settings)) as http_client:
         transport = streamable_http_client(settings.codereact_mcp_url, http_client=http_client)

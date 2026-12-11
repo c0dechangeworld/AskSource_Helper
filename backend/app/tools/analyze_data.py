@@ -27,6 +27,7 @@ from app.sqlcodeorchestrator.code import (
     render_result,
     run_task,
 )
+from app.graph.runtime_context import ChatRuntimeContext
 from app.graph.tools import ToolCategory, register_tool
 
 logger = logging.getLogger(__name__)
@@ -49,7 +50,9 @@ class AnalyzeDataArgs(BaseModel):
         default="",
         description="期望产出，如「结论+分月汇总 xlsx」；默认「结论与关键数字」",
     )
-    runtime: ToolRuntime = Field(default=None)  # 运行时注入：本轮模型与观测回调
+    # 注入参数：注解必须是裸 ToolRuntime 泛型（联合类型会让注入探测失效、runtime 跑到模型
+    # schema 里），默认 None 只是 ToolNode 注入前的占位。
+    runtime: ToolRuntime[ChatRuntimeContext, Any] = Field(default=None)  # pyright: ignore[reportAssignmentType]  # 运行时注入：本轮模型与观测回调
 
 
 @register_tool(

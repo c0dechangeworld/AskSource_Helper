@@ -23,7 +23,7 @@ async def generate_section_content(
     kind: str,
     current: str = "",
     hint: str = "",
-    variant: str = "",
+    variant: int = 0,
 ) -> str:
     """解析生效的 agent → 从模型池挑模型 → 调 LLM 生成一段上下文内容。"""
     if agent_id is not None:

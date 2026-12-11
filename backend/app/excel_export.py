@@ -328,6 +328,8 @@ def build_workbook(
     table = _normalize(table)
     wb = Workbook()
     ws = wb.active
+    if ws is None:  # 新建的 Workbook 一定有活动表，这层只用于类型收窄
+        ws = wb.create_sheet()
     ws.title = _safe_sheet_name(sheet_name)
 
     header_row = 1

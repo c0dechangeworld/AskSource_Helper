@@ -6,6 +6,7 @@
 - 具体工具一律写在 app/tools/ 下（一个工具一个文件，导入该包即完成注册）
 """
 
+from .runtime_context import ChatRuntimeContext
 from .stream_protocol import (
     ev_citations,
     ev_reasoning,
@@ -48,4 +49,5 @@ __all__ = [
     "unmet_requirements",
     "unregister_tool",
     "clear_tools",
+    "ChatRuntimeContext",
 ]

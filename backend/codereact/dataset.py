@@ -20,6 +20,18 @@ from .config import get_database_config
 from .masking import mask_value
 from .sqlguard import ReadOnlyError, quote_ident, validate_readonly, wrap_limit
 
+# DictCursor 取回的行是 dict，但 pymysql 的 stub 里 fetchall() 仍标成 tuple，
+# 统一过一遍 _rows/_row 再访问字段，避免每处都写 type: ignore。
+Row = dict[str, Any]
+
+
+def _rows(rows: Any) -> list[Row]:
+    return [dict(row) for row in rows]
+
+
+def _row(row: Any) -> Row:
+    return dict(row) if row else {}
+
 __all__ = [
     "TableNotFound",
     "connect",
@@ -46,7 +58,7 @@ class TableNotFound(LookupError):
 
 
 @contextmanager
-def connect() -> Iterator[pymysql.connections.Connection]:
+def connect() -> Iterator[pymysql.connections.Connection[Any]]:
     """建一条只读连接；用完即断（沙箱每次运行本就不长，不做池化）"""
     config = get_database_config()
     conn = pymysql.connect(
@@ -77,7 +89,7 @@ def table_names() -> list[str]:
                 "WHERE TABLE_SCHEMA = %s AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
                 (get_database_config().database,),
             )
-            return [row["t"] for row in cur.fetchall()]
+            return [row["t"] for row in _rows(cur.fetchall())]
 
 
 def _require_table(table: str) -> str:
@@ -118,7 +130,7 @@ def list_tables(keyword: str | None = None, limit: int = 120) -> list[dict[str, 
                     "comment": row["comment"] or "",
                     "rows_est": int(row["rows_est"] or 0),
                 }
-                for row in cur.fetchall()
+                for row in _rows(cur.fetchall())
             ]
 
 
@@ -131,7 +143,7 @@ def _columns(conn: Any, table: str) -> list[dict[str, Any]]:
             "ORDER BY ORDINAL_POSITION",
             (get_database_config().database, table),
         )
-        return list(cur.fetchall())
+        return _rows(cur.fetchall())
 
 
 def _table_comment(conn: Any, table: str) -> str:
@@ -142,7 +154,7 @@ def _table_comment(conn: Any, table: str) -> str:
             (get_database_config().database, table),
         )
         row = cur.fetchone()
-    return str((row or {}).get("c") or "")
+    return str(_row(row).get("c") or "")
 
 
 def describe_table(table: str) -> dict[str, Any]:
@@ -159,13 +171,13 @@ def describe_table(table: str) -> dict[str, Any]:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) AS c FROM %s" % quote_ident(name))
             row = cur.fetchone()
-        row_count = int((row or {}).get("c") or 0)
+        row_count = int(_row(row).get("c") or 0)
 
         samples: list[dict[str, str]] = []
         if take and row_count:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM %s LIMIT %d" % (quote_ident(name), take))
-                for item in cur.fetchall():
+                for item in _rows(cur.fetchall()):
                     samples.append(
                         {
                             key: _clip(mask_value(name, key, value))

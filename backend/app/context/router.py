@@ -14,6 +14,7 @@ from app.identity import CurrentUser, get_current_admin, get_current_user
 
 from . import composer
 from . import service as context_service
+from .models import AgentContextBinding, AgentContextDoc, AgentMemory, UserContextDoc
 from .schemas import (
     AgentContextBindingCreate,
     ContextGenerateRequest,
@@ -63,7 +64,7 @@ async def list_agent_bindings(
     agent_id: int,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> list[AgentContextBindingOut]:
+) -> list[AgentContextBinding]:
     try:
         await _ensure_agent(db, agent_id)
         return await context_service.list_bindings(db, agent_id)
@@ -82,7 +83,7 @@ async def create_agent_binding(
     payload: AgentContextBindingCreate,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> AgentContextBindingOut:
+) -> AgentContextBinding:
     try:
         await _ensure_agent(db, agent_id)
         return await context_service.create_binding(db, agent_id, payload)
@@ -104,7 +105,7 @@ async def update_agent_binding(
     payload: AgentContextBindingUpdate,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> AgentContextBindingOut:
+) -> AgentContextBinding:
     try:
         return await context_service.update_binding(db, binding_id, payload)
     except (context_service.ContextConflict, context_service.ContextNotFound) as exc:
@@ -140,7 +141,7 @@ async def list_agent_docs(
     include_global: bool = True,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> list[AgentContextDocOut]:
+) -> list[AgentContextDoc]:
     try:
         await _ensure_agent(db, agent_id)
         return await context_service.list_agent_docs(db, agent_id, include_global=include_global)
@@ -158,7 +159,7 @@ async def create_agent_doc(
     payload: AgentContextDocCreate,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> AgentContextDocOut:
+) -> AgentContextDoc:
     try:
         await _ensure_agent(db, payload.agent_id)
         return await context_service.create_agent_doc(db, payload)
@@ -180,7 +181,7 @@ async def update_agent_doc(
     payload: AgentContextDocUpdate,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> AgentContextDocOut:
+) -> AgentContextDoc:
     try:
         return await context_service.update_agent_doc(db, doc_id, payload)
     except (context_service.ContextConflict, context_service.ContextNotFound) as exc:
@@ -214,7 +215,7 @@ async def delete_agent_doc(
 async def list_user_docs(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> list[UserContextDocOut]:
+) -> list[UserContextDoc]:
     return await context_service.list_user_docs(db, current_user.id)
 
 
@@ -228,7 +229,7 @@ async def create_user_doc(
     payload: UserContextDocCreate,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> UserContextDocOut:
+) -> UserContextDoc:
     try:
         return await context_service.create_user_doc(db, current_user.id, payload)
     except context_service.ContextConflict as exc:
@@ -245,7 +246,7 @@ async def update_user_doc(
     payload: UserContextDocUpdate,
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> UserContextDocOut:
+) -> UserContextDoc:
     try:
         return await context_service.update_user_doc(db, current_user.id, doc_id, payload)
     except (context_service.ContextConflict, context_service.ContextNotFound) as exc:
@@ -337,7 +338,7 @@ async def list_memories(
     user_id: int | None = Query(default=None, ge=0, description="不传=全部；0=agent 全局"),
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> list[AgentMemoryOut]:
+) -> list[AgentMemory]:
     try:
         await _ensure_agent(db, agent_id)
         return await context_service.list_agent_memories(db, agent_id, user_id=user_id)
@@ -356,7 +357,7 @@ async def create_memory(
     payload: AgentMemoryCreate,
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> AgentMemoryOut:
+) -> AgentMemory:
     try:
         await _ensure_agent(db, agent_id)
         return await context_service.create_agent_memory(db, agent_id, payload)
@@ -376,7 +377,7 @@ async def update_memory(
     user_id: int | None = Query(default=None, ge=0, description="不传=不限制用户范围"),
     current_user: CurrentUser = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
-) -> AgentMemoryOut:
+) -> AgentMemory:
     try:
         await _ensure_agent(db, agent_id)
         return await context_service.update_agent_memory(

@@ -33,6 +33,7 @@ from __future__ import annotations
 import functools
 import logging
 import time
+from collections.abc import Hashable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -160,10 +161,15 @@ def build_graph(deps: OrchestratorDeps, journal: RunJournal | None = None) -> An
 
     graph.add_edge(START, NODE_PLAN)
 
-    entry_map = {NODE_SQL: NODE_SQL, NODE_CODE: NODE_CODE, NODE_ANSWER: NODE_ANSWER}
+    # 条件边的 path_map 形参是 dict[Hashable, str]（dict 键不变型），显式标注才不被判为 dict[str, str]
+    entry_map: dict[Hashable, str] = {
+        NODE_SQL: NODE_SQL,
+        NODE_CODE: NODE_CODE,
+        NODE_ANSWER: NODE_ANSWER,
+    }
     graph.add_conditional_edges(NODE_PLAN, route_after_plan, entry_map)
 
-    step_map = {**entry_map, NODE_REPLAN: NODE_REPLAN}
+    step_map: dict[Hashable, str] = {**entry_map, NODE_REPLAN: NODE_REPLAN}
     graph.add_conditional_edges(NODE_SQL, route_after_step, step_map)
     graph.add_conditional_edges(NODE_CODE, route_after_step, step_map)
 

@@ -52,7 +52,7 @@
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -64,7 +64,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 # 只调 get_tools() 不会触发注册，漏掉这行的症状是「工具默默消失了」且不报错。
 import app.tools  # noqa: F401
 from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
-from app.graph import get_tool_spec, get_tools, tool_is_available
+from app.graph import ChatRuntimeContext, get_tool_spec, get_tools, tool_is_available
 from app.graph.stream_protocol import (
     ev_citations,
     ev_reasoning,
@@ -403,7 +403,7 @@ class ModelAgent:
         不存在两个请求并发懒构建同一实例的场景。
         """
         from langchain.agents import create_agent
-        from langchain.agents.middleware import wrap_model_call
+        from langchain.agents.middleware import ModelRequest, ModelResponse, wrap_model_call
 
         tool_limits: dict[str, int] = {}
         for tool in self.tools:
@@ -413,10 +413,17 @@ class ModelAgent:
                 tool_limits[name] = spec.max_calls
 
         @wrap_model_call
-        async def select_thinking(request: Any, handler: Any) -> Any:
+        async def select_thinking(
+            request: ModelRequest[ChatRuntimeContext],
+            handler: Callable[
+                [ModelRequest[ChatRuntimeContext]], Awaitable[ModelResponse[Any]]
+            ],
+        ) -> ModelResponse[Any]:
             next_request = request
             runtime_context = request.runtime.context if request.runtime is not None else None
-            context = runtime_context if isinstance(runtime_context, Mapping) else {}
+            context: Mapping[str, Any] = (
+                runtime_context if isinstance(runtime_context, Mapping) else {}
+            )
             thinking = bool(context.get("thinking"))
             if thinking and self.thinking_model is not None:
                 next_request = next_request.override(model=self.thinking_model)
@@ -435,7 +442,12 @@ class ModelAgent:
             return await handler(next_request)
 
         @wrap_model_call
-        async def dump_llm_messages(request: Any, handler: Any) -> Any:
+        async def dump_llm_messages(
+            request: ModelRequest[ChatRuntimeContext],
+            handler: Callable[
+                [ModelRequest[ChatRuntimeContext]], Awaitable[ModelResponse[Any]]
+            ],
+        ) -> ModelResponse[Any]:
             """空实现：仅保留 middleware 挂载点，方便 debug 时在此打断点。"""
             return await handler(request)
 
@@ -443,7 +455,9 @@ class ModelAgent:
             model=self.chat_model,
             tools=self.tools,
             middleware=[select_thinking, dump_llm_messages],
-            context_schema=dict,
+            # 类型必须是 ContextT（typ. TypedDict），传 `dict` 会让重载解析不到、
+            # 中间件里的 request.runtime.context 退化成 Any。
+            context_schema=ChatRuntimeContext,
         )
 
     def effective_thinking(self, thinking: bool | None) -> bool:
