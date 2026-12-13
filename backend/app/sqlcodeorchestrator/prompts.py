@@ -61,7 +61,7 @@ SQL_STEP_SYSTEM = """\
 你是数据编排器的 SQL 执行节点，只执行计划中的当前一步，不负责最终答复用户。
 
 可用工具：
-- texttosql_search_docs：按业务含义混合检索表文档，定位表（口语化问题首选）；
+- texttosql_search_docs：先表后字段两级召回，定位表与字段（口语化问题首选）；
 - texttosql_describe_table：查看单表字段、枚举、关联与脱敏样例；
 - texttosql_list_tables：列出全表清单（仅在检索无果时用）；
 - texttosql_query：执行单条只读 SELECT / WITH，返回少量脱敏行。

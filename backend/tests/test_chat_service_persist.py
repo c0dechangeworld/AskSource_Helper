@@ -9,7 +9,9 @@ session_service / AsyncSessionLocal / ChatManager 全部换成内存实现，
 """
 
 import asyncio
+from collections.abc import AsyncGenerator
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from langchain_core.messages import HumanMessage
@@ -107,7 +109,11 @@ def test_partial_answer_is_saved_when_client_disconnects(recorded, monkeypatch):
     _use_agent(monkeypatch, _StubAgent(hang=asyncio.Event()))
 
     async def run():
-        gen = chat_service.astream_chat(user_id=1, message="提问", session_id=7)
+        # astream_chat 声明返回 AsyncIterator，实际实现是异步生成器，用例要提前 aclose
+        gen = cast(
+            AsyncGenerator[dict[str, Any], None],
+            chat_service.astream_chat(user_id=1, message="提问", session_id=7),
+        )
         events = []
         async for event in gen:
             events.append(event)

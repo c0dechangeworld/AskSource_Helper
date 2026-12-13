@@ -109,10 +109,10 @@ def _fake_engine(rows: list[dict]):
     class _Engine:
         def connect(self):
             class _Ctx:
-                async def __aenter__(self_inner):
+                async def __aenter__(self):
                     return conn
 
-                async def __aexit__(self_inner, *exc):
+                async def __aexit__(self, *exc):
                     return False
 
             return _Ctx()

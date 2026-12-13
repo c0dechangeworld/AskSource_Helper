@@ -10,6 +10,9 @@ import asyncio
 from datetime import datetime
 from decimal import Decimal
 from types import SimpleNamespace
+from typing import cast
+
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 import app.sqlcodeorchestrator.sql.profiler as profiler
 from app.sqlcodeorchestrator.sql.render import render_database, render_table
@@ -102,13 +105,18 @@ class FakeConn:
         return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: []))
 
 
+def _as_conn(conn: object) -> AsyncConnection:
+    """FakeConn 只实现 infer_relations 用到的方法，cast 让类型检查通过，运行期仍是替身。"""
+    return cast(AsyncConnection, conn)
+
+
 def test_infer_relations_prefers_real_foreign_key():
     fks = [{"table_name": "po_order_entry", "column_name": "bill_no",
             "target_table": "po_order", "target_column": "bill_no"}]
     columns = [{"name": "bill_no", "data_type": "varchar(50)", "col_key": "",
                 "extra": "", "comment": "", "nullable": "NO", "default_value": None}]
     relations = asyncio.run(
-        profiler.infer_relations(FakeConn([]), "po_order_entry", columns, {}, fks)
+        profiler.infer_relations(_as_conn(FakeConn([])), "po_order_entry", columns, {}, fks)
     )
     assert len(relations) == 1
     assert relations[0].kind == "foreign_key"
@@ -116,7 +124,7 @@ def test_infer_relations_prefers_real_foreign_key():
 
 
 def test_infer_relations_uses_overlap_ratio():
-    conn = FakeConn([("COUNT(*) AS total", [{"total": 100, "matched": 95}])])
+    conn = _as_conn(FakeConn([("COUNT(*) AS total", [{"total": 100, "matched": 95}])]))
     columns = [{"name": "shop_no", "data_type": "int", "col_key": "",
                 "extra": "", "comment": "", "nullable": "NO", "default_value": None}]
     relations = asyncio.run(profiler.infer_relations(conn, "po_order", columns, {}, []))
@@ -128,7 +136,7 @@ def test_infer_relations_uses_overlap_ratio():
 
 
 def test_infer_relations_drops_low_overlap():
-    conn = FakeConn([("COUNT(*) AS total", [{"total": 100, "matched": 10}])])
+    conn = _as_conn(FakeConn([("COUNT(*) AS total", [{"total": 100, "matched": 10}])]))
     columns = [{"name": "shop_no", "data_type": "int", "col_key": "",
                 "extra": "", "comment": "", "nullable": "NO", "default_value": None}]
     assert asyncio.run(profiler.infer_relations(conn, "po_order", columns, {}, [])) == []
@@ -136,7 +144,7 @@ def test_infer_relations_drops_low_overlap():
 
 def test_infer_relations_skips_auto_increment_primary_key():
     """自增主键不能当关联源，否则 id 会命中所有表的 id。"""
-    conn = FakeConn([("COUNT(*) AS total", [{"total": 2000, "matched": 2000}])])
+    conn = _as_conn(FakeConn([("COUNT(*) AS total", [{"total": 2000, "matched": 2000}])]))
     columns = [{"name": "id", "data_type": "int", "col_key": "PRI",
                 "extra": "auto_increment", "comment": "", "nullable": "NO",
                 "default_value": None}]
@@ -148,7 +156,7 @@ def test_infer_relations_skips_auto_increment_primary_key():
 
 def test_infer_relations_rejects_single_value_column():
     """去重后只有 1 个取值（create_user 恒为 1）时，重叠率 100% 也不可信。"""
-    conn = FakeConn([("COUNT(*) AS total", [{"total": 1, "matched": 1}])])
+    conn = _as_conn(FakeConn([("COUNT(*) AS total", [{"total": 1, "matched": 1}])]))
     columns = [{"name": "create_user", "data_type": "bigint", "col_key": "",
                 "extra": "", "comment": "", "nullable": "YES", "default_value": None}]
     assert asyncio.run(profiler.infer_relations(conn, "po_order", columns, {}, [])) == []
@@ -156,7 +164,7 @@ def test_infer_relations_rejects_single_value_column():
 
 def test_infer_relations_drops_self_reference_on_bill_no():
     """bill_no 关联到自己这张表的 bill_no 不是有意义的关联。"""
-    conn = FakeConn([("COUNT(*) AS total", [{"total": 2000, "matched": 2000}])])
+    conn = _as_conn(FakeConn([("COUNT(*) AS total", [{"total": 2000, "matched": 2000}])]))
     columns = [{"name": "bill_no", "data_type": "varchar(50)", "col_key": "",
                 "extra": "", "comment": "", "nullable": "NO", "default_value": None}]
     key_columns = {"po_order": {"bill_no"}, "se_order": {"bill_no"}}
@@ -301,43 +309,75 @@ def test_diff_columns_new_table_has_empty_structure():
     }
 
 
-def test_chunk_text_splits_overlong_single_line():
-    from app.sqlcodeorchestrator.sql import vector_index
-
-    chunks = vector_index.chunk_text("A" * 5000)
-    assert len(chunks) > 1
-    assert all(len(c) <= vector_index.CHUNK_SIZE for c in chunks)
-
-
 def test_build_documents_truncates_by_utf8_bytes():
-    from app.sqlcodeorchestrator.sql import vector_index
+    """两级都不切块：表级一表一条、字段级一列一条，只按 schema 字节上限截断。"""
+    from app.sqlcodeorchestrator.sql import column_index, table_index
 
-    docs = vector_index.build_documents(
+    table_docs = table_index.build_documents(
         "wms",
         [
             {
                 "table_name": "t",
                 "table_comment": "注" * 5000,
-                "profile_text": "好" * 30000,
+                "summary_text": "好" * 30000,
                 "related_tables": ["r%d" % i for i in range(80)],
             }
         ],
     )
-    assert docs
-    assert len(docs[0]["table_comment"].encode("utf-8")) <= vector_index.TABLE_COMMENT_MAX_BYTES
-    assert len(docs[0]["related_tables"]) == vector_index.RELATED_TABLES_MAX
-    assert max(len(d["profile_text"].encode("utf-8")) for d in docs) <= (
-        vector_index.PROFILE_TEXT_MAX_BYTES
+    assert len(table_docs) == 1
+    assert len(table_docs[0]["table_comment"].encode("utf-8")) <= (
+        table_index.TABLE_COMMENT_MAX_BYTES
+    )
+    assert len(table_docs[0]["related_tables"]) == table_index.RELATED_TABLES_MAX
+    assert len(table_docs[0]["summary_text"].encode("utf-8")) <= (
+        table_index.SUMMARY_TEXT_MAX_BYTES
+    )
+
+    column_docs = column_index.build_documents(
+        "wms",
+        [
+            {
+                "table_name": "t",
+                "table_comment": "注" * 5000,
+                "column_name": "c",
+                "comment": "释" * 5000,
+                "data_type": "varchar(32)",
+                "column_kind": "business",
+                "field_text": "好" * 30000,
+            }
+        ],
+    )
+    assert len(column_docs) == 1
+    assert len(column_docs[0]["column_comment"].encode("utf-8")) <= (
+        column_index.COLUMN_COMMENT_MAX_BYTES
+    )
+    assert len(column_docs[0]["field_text"].encode("utf-8")) <= (
+        column_index.FIELD_TEXT_MAX_BYTES
     )
 
 
 def test_content_hash_changes_with_text_and_embedding():
-    from app.sqlcodeorchestrator.sql.service import _content_hash
+    from app.sqlcodeorchestrator.sql.service import (
+        _column_content_hash,
+        _table_content_hash,
+    )
 
     profile = _profile()
-    assert _content_hash(profile, "bge-m3/1024") == _content_hash(profile, "bge-m3/1024")
-    assert _content_hash(profile, "bge-m3/1024") != _content_hash(profile, "bge-m3/1536")
+    assert _table_content_hash(profile, "bge-m3/1024") == _table_content_hash(
+        profile, "bge-m3/1024"
+    )
+    assert _table_content_hash(profile, "bge-m3/1024") != _table_content_hash(
+        profile, "bge-m3/1536"
+    )
+    assert _column_content_hash(profile, "bge-m3/1024") != _column_content_hash(
+        profile, "bge-m3/1536"
+    )
 
     changed = _profile()
     changed.comment = "改过的注释"
-    assert _content_hash(profile, "bge-m3/1024") != _content_hash(changed, "bge-m3/1024")
+    assert _table_content_hash(profile, "bge-m3/1024") != _table_content_hash(
+        changed, "bge-m3/1024"
+    )
+    assert _column_content_hash(profile, "bge-m3/1024") != _column_content_hash(
+        changed, "bge-m3/1024"
+    )

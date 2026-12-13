@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -343,7 +344,7 @@ class _CaptureGraph:
     """吞掉图事件，只记下 astream 收到的 context"""
 
     def __init__(self) -> None:
-        self.context = None
+        self.context: dict[str, Any] | None = None
 
     async def astream_events(self, state, **kwargs):
         self.context = kwargs.get("context")
@@ -383,11 +384,13 @@ def test_model_agent_puts_code_model_into_context(monkeypatch):
             pass
 
     asyncio.run(drain(thinking=True))
+    assert graph.context is not None
     assert graph.context["thinking"] is True
     assert graph.context[CODE_MODEL_CONTEXT_KEY] is agent.thinking_model
     assert graph.context[CODE_MODEL_CONTEXT_KEY].tag == "on"
 
     asyncio.run(drain(thinking=False))
+    assert graph.context is not None
     assert graph.context[CODE_MODEL_CONTEXT_KEY] is agent.chat_model
     assert graph.context[CODE_MODEL_CONTEXT_KEY].tag == "off"
 
@@ -412,6 +415,7 @@ def test_model_agent_puts_session_id_into_context(monkeypatch):
             pass
 
     asyncio.run(drain())
+    assert graph.context is not None
     assert graph.context[CODE_SESSION_CONTEXT_KEY] == "42"
 
 
@@ -485,7 +489,11 @@ def test_run_task_traces_tool_calls_with_session_metadata(monkeypatch):
     seen: list[dict] = []
 
     @tool
-    async def run_code(code: str, timeout_s: int = 30, config: RunnableConfig = None) -> str:
+    async def run_code(
+        code: str,
+        timeout_s: int = 30,
+        config: RunnableConfig = None,  # pyright: ignore[reportArgumentType]  langchain 注入，默认值只为可调用
+    ) -> str:
         """执行代码"""
         seen.append(dict(config or {}))
         return "执行成功"

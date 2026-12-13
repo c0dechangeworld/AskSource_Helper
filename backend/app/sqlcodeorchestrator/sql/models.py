@@ -46,6 +46,11 @@ class TextToSqlTableDoc(Base):
     vector_fingerprint: Mapped[str] = mapped_column(
         String(64), nullable=False, default="", server_default=""
     )
+    # 字段级索引的独立指纹：表级与字段级各自推进，任一侧失败只补那一侧。
+    # 空串天然表示「从未同步」，首次刷新会当作待同步，不回填。
+    column_vector_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
 
     generated_at: Mapped[datetime] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())

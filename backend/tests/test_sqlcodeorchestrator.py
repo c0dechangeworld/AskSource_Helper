@@ -39,6 +39,8 @@ from app.sqlcodeorchestrator.state import (
     STATUS_ERROR,
     STATUS_INSUFFICIENT,
     STATUS_OK,
+    OrchestratorState,
+    PlanStep,
     new_step,
 )
 
@@ -170,7 +172,15 @@ def test_parse_step_verdict_reads_last_marker_only():
 # ---------------------------------------------------------------- 路由纪律
 
 
-def _state(plan, cursor, status, *, retry=False, replans=0, streak=0):
+def _state(
+    plan: list[PlanStep],
+    cursor: int,
+    status: str,
+    *,
+    retry: bool = False,
+    replans: int = 0,
+    streak: int = 0,
+) -> OrchestratorState:
     return {
         "plan": plan,
         "cursor": cursor,
@@ -206,7 +216,7 @@ def test_route_replans_only_on_the_three_signals():
 
 
 def test_route_after_plan_without_steps_goes_to_answer():
-    assert route_after_plan({"plan": [], "cursor": 0}) == NODE_ANSWER
+    assert route_after_plan(_state([], 0, "")) == NODE_ANSWER
     assert route_after_plan(_state([new_step(step_id=1, kind="code", goal="x")], 0, "")) == NODE_CODE
 
 
@@ -403,7 +413,7 @@ def test_deadline_stop_keeps_unexecuted_step_in_remaining(monkeypatch):
 def test_render_result_reports_progress_artifacts_and_pending_steps():
     from app.sqlcodeorchestrator import OrchestratorResult
 
-    step = dict(new_step(step_id=1, kind="code", goal="出报表"))
+    step: PlanStep = new_step(step_id=1, kind="code", goal="出报表")
     step.update(
         {
             "status": STATUS_OK,

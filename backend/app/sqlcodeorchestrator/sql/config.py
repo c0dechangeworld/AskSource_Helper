@@ -56,11 +56,21 @@ def get_target_database() -> str:
 
 @lru_cache
 def get_milvus_config() -> dict[str, str]:
-    """Milvus 连接配置：url / token / db_name / collection，全部从 env 读取。"""
+    """Milvus 连接配置：url / token / db_name / 两级 collection，全部从 env 读取。"""
     return {
         "url": os.getenv("MILVUS_URL", "http://127.0.0.1:19530"),
         "token": os.getenv("MILVUS_TOKEN", ""),
         "db_name": os.getenv("MILVUS_DB_NAME", "default"),
+        # 新表级 collection 必须用 v2 schema；不要回落到旧 MILVUS_COLLECTION，
+        # 旧 collection 没有 summary_text 字段，混用会在 upsert 时直接报错。
+        "table_collection": os.getenv(
+            "MILVUS_TABLE_COLLECTION", "texttosql_table_docs_v2"
+        ),
+        "column_collection": os.getenv(
+            "MILVUS_COLUMN_COLLECTION", "texttosql_column_docs_v1"
+        ),
+        # 只给影子比对和旧 vector_index.py 用；新模块不读这个键。
+        # 删除旧模块时一起删掉，避免两套配置长期并存。
         "collection": os.getenv("MILVUS_COLLECTION", "texttosql_table_docs"),
     }
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -26,7 +27,7 @@ def artifact_root(tmp_path, monkeypatch):
 
 
 def test_run_happy_path_with_file_protocol_and_bad_timeout_fallback(artifact_root):
-    result = sandbox.run_code('print("hi")', timeout_s="abc")  # 非法超时退化成默认值
+    result = sandbox.run_code('print("hi")', timeout_s=cast(int, "abc"))  # 非法超时退化成默认值
 
     assert result["ok"] is True
     assert "hi" in result["stdout"]
@@ -135,7 +136,9 @@ def test_save_excel_helper_writes_xlsx_artifact(artifact_root):
 
     from openpyxl import load_workbook
 
-    sheet = load_workbook(sandbox.find_artifact("城市销量.xlsx"))["数据"]
+    xlsx = sandbox.find_artifact("城市销量.xlsx")
+    assert xlsx is not None, "产物必须能按名字找回"
+    sheet = load_workbook(xlsx)["数据"]
     assert sheet["A3"].value == "上海" and sheet["B3"].value == 12
     assert sheet["C4"].value == "新开"
 

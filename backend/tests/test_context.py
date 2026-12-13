@@ -2,11 +2,13 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from langchain_core.messages import SystemMessage
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.context.assembler import build_skills_snapshot
 from app.context.models import AgentContextBinding, AgentContextDoc, AgentMemory, UserContextDoc
@@ -25,6 +27,11 @@ def _all_routes():
         inner = getattr(route, "original_router", None) or getattr(route, "routes", None)
         if inner is not None:
             stack.extend(list(inner.routes) if hasattr(inner, "routes") else inner)
+
+
+def _as_session(db: Any) -> AsyncSession:
+    """测试替身只实现被调到的那几个方法，cast 一下让类型检查通过，运行期仍是替身。"""
+    return cast(AsyncSession, db)
 
 
 def _dependency_names(route: APIRoute) -> set[str]:
@@ -52,12 +59,12 @@ def test_agent_context_routes_require_admin():
         ("/context/agent-docs", "GET"),
         ("/context/agent-docs", "POST"),
     ]:
-        route = next(r for r in _all_routes() if r.path == path and method in r.methods)
+        route = next(r for r in _all_routes() if r.path == path and method in (r.methods or ()))
         assert "get_current_admin" in _dependency_names(route)
 
 
 def test_user_context_routes_require_login():
-    route = next(r for r in _all_routes() if r.path == "/context/user-docs" and "GET" in r.methods)
+    route = next(r for r in _all_routes() if r.path == "/context/user-docs" and "GET" in (r.methods or ()))
     deps = _dependency_names(route)
     assert "get_current_user" in deps
     assert "get_current_admin" not in deps
@@ -87,7 +94,7 @@ def test_list_agent_docs_uses_or_for_scoped_and_global():
             calls.append(str(stmt.compile(compile_kwargs={"literal_binds": True})))
             return FakeScalars()
 
-    asyncio.run(list_agent_docs(FakeDb(), 7))
+    asyncio.run(list_agent_docs(_as_session(FakeDb()), 7))
     sql = calls[0]
     assert "agent_id = 7" in sql
     assert " OR " in sql
@@ -109,7 +116,7 @@ def test_list_agent_memories_scopes_global_and_user():
             calls.append(str(stmt.compile(compile_kwargs={"literal_binds": True})))
             return FakeScalars()
 
-    asyncio.run(list_agent_memories(FakeDb(), 7, user_id=3))
+    asyncio.run(list_agent_memories(_as_session(FakeDb()), 7, user_id=3))
     sql = calls[0]
     assert "agent_id = 7" in sql
     assert "user_id = 0" in sql
@@ -142,7 +149,7 @@ def test_create_agent_memory_uses_payload_user_id():
             pass
 
     row = asyncio.run(
-        create_agent_memory(FakeDb(), 7, AgentMemoryCreate(user_id=3, content="x"))
+        create_agent_memory(_as_session(FakeDb()), 7, AgentMemoryCreate(user_id=3, content="x"))
     )
     assert row.user_id == 3
     assert row.agent_id == 7
@@ -181,7 +188,7 @@ def test_create_global_agent_doc_rejects_duplicate_key():
 
     payload = AgentContextDocCreate(key="agents_guide", content="x")
     with pytest.raises(context_service.ContextConflict):
-        asyncio.run(context_service.create_agent_doc(FakeDb(), payload))
+        asyncio.run(context_service.create_agent_doc(_as_session(FakeDb()), payload))
 
 
 def test_astream_places_system_prompt_before_history():
@@ -189,7 +196,7 @@ def test_astream_places_system_prompt_before_history():
 
     from app.chat.chat_manager import ModelAgent
 
-    seen: dict[str, list] = {}
+    seen: dict[str, Any] = {}
 
     class FakeCompiled:
         # config 是 ModelAgent.astream 现在必传的（recursion_limit / callbacks），
@@ -231,7 +238,7 @@ def test_astream_places_system_prompt_before_history():
 def test_generate_route_registered_and_admin_only():
     assert "/context/generate" in app.openapi()["paths"]
     route = next(
-        r for r in _all_routes() if r.path == "/context/generate" and "POST" in r.methods
+        r for r in _all_routes() if r.path == "/context/generate" and "POST" in (r.methods or ())
     )
     assert "get_current_admin" in _dependency_names(route)
 
@@ -239,7 +246,7 @@ def test_generate_route_registered_and_admin_only():
 def test_generate_context_content_uses_kind_prompt_and_cleans_fence():
     from app.context import generator
 
-    seen: dict[str, list] = {}
+    seen: dict[str, Any] = {}
 
     class FakeModel:
         async def ainvoke(self, messages):

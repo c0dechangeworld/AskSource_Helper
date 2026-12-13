@@ -28,7 +28,7 @@ from app.database import AsyncSessionLocal
 from . import profiler
 from .config import get_embedding_config, get_target_database, get_target_url
 from .models import TextToSqlTableDoc
-from .render import render_table
+from .render import column_kind, render_column_doc, render_table, render_table_summary
 from .schemas import ColumnProfile, DatabaseProfile, RelationProfile, SampleRow, TableProfile
 
 _engine: AsyncEngine | None = None
@@ -229,17 +229,18 @@ async def _scan_database() -> tuple[list[TableProfile], dict[str, str]]:
 
 
 async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
-    """扫目标库 → 按结构指纹增量落库 → 只把变动的表增量同步进 Milvus。
+    """扫目标库 → 按结构指纹与内容哈希增量落库 → 表级、字段级各自增量同步 Milvus。
 
-    一次调用完成「重建描述 + 同步向量库」两件事：
-    1) 指纹与 schema_fingerprint 相同：表结构没变，跳过画像重写；
-    2) 指纹变了：重写 profile_json / markdown，并记入 changed（含增删列明细）；
-    3) 还要同步向量的是「画像变了」或「上次向量同步失败（vector_fingerprint 落后）」的表。
+    一次调用完成「重建描述 + 同步两级向量库」：
+    1) schema_fingerprint 与内容哈希都没变：表结构没变，跳过画像重写；
+    2) 任一变了：重写 profile_json / markdown，并记入 changed（含增删列明细）；
+    3) 表级、字段级各自比对 vector_fingerprint / column_vector_fingerprint，
+       各自同步、各自推进指纹，互不阻塞。
 
     向量同步放在库提交之后：同步失败不会回滚已更新的画像，
-    但 vector_fingerprint 保持不变，下次刷新会自动重试这批表。
+    对应级别的指纹保持不变，下次刷新会自动重试这批表。
     """
-    from . import vector_index
+    from . import column_index, table_index
 
     database = get_target_database()
     generated_at = _now()
@@ -249,9 +250,6 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
     # 内容哈希 = 渲染文本 + 注释 + embedding 签名；模型或维度变了也要重灌向量
     embed_cfg = get_embedding_config()
     embedding_sig = "%s/%s" % (embed_cfg["model"], embed_cfg["dim"])
-    content_hashes = {
-        profile.table: _content_hash(profile, embedding_sig) for profile in tables
-    }
 
     async def _write(session: AsyncSession) -> dict[str, Any]:
         existing = {
@@ -267,13 +265,16 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
 
         created = updated = unchanged = 0
         changed: list[dict[str, Any]] = []
-        pending_vectors: list[str] = []
-        synced_hashes: dict[str, str] = {}
+        pending_tables: list[str] = []
+        pending_columns: list[str] = []
+        table_hashes: dict[str, str] = {}
+        column_hashes: dict[str, str] = {}
 
         for profile in tables:
             fingerprint = fingerprints[profile.table]
             current = existing.get(profile.table)
-            content_hash = content_hashes[profile.table]
+            table_hash = _table_content_hash(profile, embedding_sig)
+            column_hash = _column_content_hash(profile, embedding_sig)
 
             if current is None:
                 session.add(
@@ -282,17 +283,31 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
                     )
                 )
                 created += 1
-                pending_vectors.append(profile.table)
-                # 新建表也要记录内容哈希，否则首次同步成功后 vector_fingerprint 仍为空，
+                pending_tables.append(profile.table)
+                pending_columns.append(profile.table)
+                # 新建表也要记录内容哈希，否则首次同步成功后指纹仍为空，
                 # 下次刷新会把它当成「上次失败」再灌一遍
-                synced_hashes[profile.table] = content_hash
+                table_hashes[profile.table] = table_hash
+                column_hashes[profile.table] = column_hash
                 changed.append({"table": profile.table, "kind": "created", "columns": _empty_diff()})
                 continue
 
-            if current.schema_fingerprint != fingerprint:
+            # schema_fingerprint 只看列元数据，relations 变化不在其中；
+            # 落库条件必须同时看内容哈希，否则会出现「向量索引已更新、
+            # profile_json/markdown 还是旧画像」，resync_vector_index() 再把旧内容灌回去。
+            schema_changed = current.schema_fingerprint != fingerprint
+            # 画像落库看「表摘要文本」是否有变化，不把 embedding 签名算进来：
+            # 换模型只需要重灌向量，不应该重写 profile_json / markdown
+            content_changed = (
+                render_table_summary(_row_to_profile(current))
+                != render_table_summary(profile)
+            )
+            if schema_changed or content_changed:
                 old_columns = (current.profile_json or {}).get("columns") or []
-                diff = diff_columns(
-                    old_columns, [_column_dict(c) for c in profile.columns]
+                diff = (
+                    diff_columns(old_columns, [_column_dict(c) for c in profile.columns])
+                    if schema_changed
+                    else _empty_diff()
                 )
                 for key, value in _profile_to_row(
                     profile, database, generated_at, fingerprint
@@ -305,10 +320,13 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
             else:
                 unchanged += 1
 
-            # 结构没变但内容或 embedding 变了，也要重灌；上次同步失败的同样补上
-            if current.vector_fingerprint != content_hash:
-                pending_vectors.append(profile.table)
-                synced_hashes[profile.table] = content_hash
+            # 向量同步：两级各自独立判断
+            if current.vector_fingerprint != table_hash:
+                pending_tables.append(profile.table)
+                table_hashes[profile.table] = table_hash
+            if current.column_vector_fingerprint != column_hash:
+                pending_columns.append(profile.table)
+                column_hashes[profile.table] = column_hash
 
         stale = set(existing) - {profile.table for profile in tables}
         if stale:
@@ -326,8 +344,10 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
             "unchanged": unchanged,
             "changed": changed,
             "removed": sorted(stale),
-            "pending_vectors": pending_vectors,
-            "synced_hashes": synced_hashes,
+            "pending_tables": pending_tables,
+            "pending_columns": pending_columns,
+            "table_hashes": table_hashes,
+            "column_hashes": column_hashes,
         }
 
     if db is not None:
@@ -336,21 +356,46 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
         async with AsyncSessionLocal() as session:
             result = await _write(session)
 
-    pending = result.pop("pending_vectors", [])
-    synced_hashes = result.pop("synced_hashes", {})
+    pending_tables = result.pop("pending_tables", [])
+    pending_columns = result.pop("pending_columns", [])
+    table_hashes = result.pop("table_hashes", {})
+    column_hashes = result.pop("column_hashes", {})
     vector_result: dict[str, Any] = {}
     vector_error = ""
+
+    # 两级各自 try：表级抛错不能让字段级完全不执行（I5）。
+    # 否则字段级指纹永远停在旧值。
     try:
-        items = [_vector_item(profiles[name]) for name in pending]
-        vector_result = await vector_index.sync_tables(
-            database, items, removed_tables=result.get("removed") or []
+        # 表级结果直接铺在 vector 顶层，保持前端 vector.tables / vector.documents 的读法
+        vector_result = await table_index.sync_tables(
+            database,
+            [_table_doc_item(profiles[name]) for name in pending_tables],
+            removed_tables=result.get("removed") or [],
         )
-        if pending:
-            # 只有整批同步成功才推进 vector_fingerprint；抛异常时保持原值，下次自动重试
-            await _mark_vector_synced(db, database, synced_hashes)
+        if pending_tables:
+            # 只有整批同步成功才推进指纹；抛异常时保持原值，下次自动重试
+            await _mark_vector_synced(
+                db, database, "vector_fingerprint", table_hashes
+            )
     except Exception as exc:
-        logger.warning("Milvus 同步失败，已保留待同步标记：%s", exc)
-        vector_error = "%s: %s" % (exc.__class__.__name__, exc)
+        logger.warning("表级向量同步失败：%s", exc)
+        vector_error += "table: %s; " % exc
+
+    try:
+        vector_result["column"] = await column_index.sync_columns(
+            database,
+            # 一列一条的扁平列表。不要再包一层 list：build_documents 会按
+            # item["table_name"] 取值，传成 list[list[dict]] 直接 TypeError
+            [row for name in pending_columns for row in _column_doc_items(profiles[name])],
+            removed_tables=result.get("removed") or [],
+        )
+        if pending_columns:
+            await _mark_vector_synced(
+                db, database, "column_vector_fingerprint", column_hashes
+            )
+    except Exception as exc:
+        logger.warning("字段级向量同步失败：%s", exc)
+        vector_error += "column: %s; " % exc
 
     return {
         "database": database,
@@ -372,36 +417,77 @@ def _text_content_hash(text: str, comment: str, embedding_sig: str) -> str:
         },
         ensure_ascii=False,
         separators=(",", ":"),
+        sort_keys=True,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _content_hash(profile: TableProfile, embedding_sig: str) -> str:
-    """表在当前 embedding 配置下的内容哈希，用作 vector_fingerprint。
+def _table_content_hash(profile: TableProfile, embedding_sig: str) -> str:
+    """表级内容哈希：精简表描述全文 + 表注释 + embedding 签名。
 
-    结构指纹只覆盖列定义；实际灌进 Milvus 的是渲染后的文本（含枚举、样例、
-    注释）。脱敏规则或渲染格式一变，结构没变但内容变了，必须重新同步，
-    所以这里对「渲染文本 + 表注释 + 模型签名」求哈希。
+    渲染函数是哈希的唯一文本来源：不要另写一套「给哈希用」的渲染，
+    否则写进索引的文本和计算指纹的文本会漂移。
     """
-    return _text_content_hash(render_table(profile), profile.comment or "", embedding_sig)
+    return _text_content_hash(
+        render_table_summary(profile), profile.comment or "", embedding_sig
+    )
 
 
-def _vector_item(profile: TableProfile) -> dict[str, Any]:
-    """把 TableProfile 转成 vector_index 需要的最小输入。"""
+def _column_content_hash(profile: TableProfile, embedding_sig: str) -> str:
+    """字段级内容哈希：全部字段文档按列名排序拼接 + 表注释 + embedding 签名。
+
+    排序是刻意的：数据库列顺序变化（ALTER TABLE ... AFTER）不应该让
+    800 条字段文档全部重灌。
+    """
+    payload = "\n".join(
+        render_column_doc(profile, column)
+        for column in sorted(profile.columns, key=lambda item: item.name)
+    )
+    return _text_content_hash(payload, profile.comment or "", embedding_sig)
+
+
+def _table_doc_item(profile: TableProfile) -> dict[str, Any]:
+    """把 TableProfile 转成 table_index 需要的最小输入。"""
     return {
         "table_name": profile.table,
         "table_comment": profile.comment or "",
-        "profile_text": render_table(profile),
+        "summary_text": render_table_summary(profile),
         "related_tables": sorted(
             {r.target_table for r in profile.relations if r.target_table}
         ),
     }
 
 
+def _column_doc_items(profile: TableProfile) -> list[dict[str, Any]]:
+    """把 TableProfile 展开成「一列一条」的 column_index 输入。"""
+    return [
+        {
+            "table_name": profile.table,
+            "table_comment": profile.comment or "",
+            "column_name": column.name,
+            "comment": column.comment,
+            "data_type": column.data_type,
+            "column_kind": column_kind(column),
+            "is_primary": column.is_primary,
+            "is_foreign": column.is_foreign,
+            "field_text": render_column_doc(profile, column),
+        }
+        for column in profile.columns
+    ]
+
+
+_VECTOR_FIELDS = {"vector_fingerprint", "column_vector_fingerprint"}
+
+
 async def _mark_vector_synced(
-    db: AsyncSession | None, database: str, fingerprints: dict[str, str]
+    db: AsyncSession | None,
+    database: str,
+    field_name: str,
+    fingerprints: dict[str, str],
 ) -> None:
-    """批量推进 vector_fingerprint（内容哈希），表示这些表的向量已与当前内容一致。"""
+    """批量推进指定级别的内容指纹，表示这批表的该级向量已与当前内容一致。"""
+    if field_name not in _VECTOR_FIELDS:
+        raise ValueError("未知的向量指纹字段：%s" % field_name)
     if not fingerprints:
         return
 
@@ -416,7 +502,7 @@ async def _mark_vector_synced(
                     TextToSqlTableDoc.database_name == database,
                     TextToSqlTableDoc.table_name.in_(tables),
                 )
-                .values(vector_fingerprint=fingerprint)
+                .values(**{field_name: fingerprint})
             )
         await session.commit()
 
@@ -491,42 +577,18 @@ async def _generated_times(db: AsyncSession) -> list[datetime]:
     return [value for value in rows.all() if value is not None]
 
 
-async def build_vector_documents(db: AsyncSession) -> list[dict[str, Any]]:
-    """把库里的 texttosql_table_docs 转成待写 Milvus 的条目（全量兜底用）。
-
-    正常路径是 rebuild_profile 内的增量同步；这里只用于
-    「画像已在库、Milvus 被清空需要整体补一遍」的场景。
-    """
-    database = get_target_database()
-    rows = (
-        await db.scalars(
-            select(TextToSqlTableDoc).where(TextToSqlTableDoc.database_name == database)
-        )
-    ).all()
-
-    items: list[dict[str, Any]] = []
-    for row in rows:
-        profile = _row_to_profile(row)
-        related = sorted({r.target_table for r in profile.relations if r.target_table})
-        items.append(
-            {
-                "table_name": row.table_name,
-                "table_comment": profile.comment or "",
-                "profile_text": row.markdown or render_table(profile),
-                "related_tables": related,
-            }
-        )
-    return items
-
-
 async def resync_vector_index(db: AsyncSession) -> dict[str, Any]:
-    """把库里已有的画像全量重灌 Milvus（向量库被清空 / 换 collection 后的兜底）。
+    """把库里已有的画像全量重灌两级 Milvus（向量库被清空 / 换 collection 后的兜底）。
 
     与 rebuild_profile 的区别：不扫目标库、不改画像，只读库重新向量化。
-    成功后一并推进 vector_fingerprint，否则下次 refresh 又会把它们当成
+    成功后一并推进两级指纹，否则下次 refresh 又会把它们当成
     「上次同步失败」全量重灌一遍。
+
+    两级必须各自 try/except：表级抛错不能连带字段级不执行，
+    否则字段级指纹永远停在旧值。任一级失败都记进 vector_error，
+    让前端能看见「部分成功」而不是被一个 502 吞掉。
     """
-    from . import vector_index
+    from . import column_index, table_index
 
     database = get_target_database()
     embed_cfg = get_embedding_config()
@@ -540,28 +602,44 @@ async def resync_vector_index(db: AsyncSession) -> dict[str, Any]:
     if not rows:
         raise TableNotFound("库里还没有任何表画像，请先重建描述")
 
-    items: list[dict[str, Any]] = []
-    hashes: dict[str, str] = {}
+    table_items: list[dict[str, Any]] = []
+    column_items: list[dict[str, Any]] = []
+    table_hashes: dict[str, str] = {}
+    column_hashes: dict[str, str] = {}
+
     for row in rows:
         profile = _row_to_profile(row)
-        text = row.markdown or render_table(profile)
-        related = sorted({r.target_table for r in profile.relations if r.target_table})
-        items.append(
-            {
-                "table_name": row.table_name,
-                "table_comment": profile.comment or "",
-                "profile_text": text,
-                "related_tables": related,
-            }
-        )
-        hashes[row.table_name] = _text_content_hash(text, profile.comment or "", embedding_sig)
+        # 索引文本必须与 _table_content_hash 同一口径（render_table_summary），
+        # 用 row.markdown 会让指纹一直「自认为已同步」
+        table_items.append(_table_doc_item(profile))
+        column_items.extend(_column_doc_items(profile))
+        table_hashes[row.table_name] = _table_content_hash(profile, embedding_sig)
+        column_hashes[row.table_name] = _column_content_hash(profile, embedding_sig)
 
-    vector_result = await vector_index.sync_tables(database, items, removed_tables=[])
-    await _mark_vector_synced(db, database, hashes)
+    vector: dict[str, Any] = {}
+    vector_error = ""
+
+    try:
+        vector = await table_index.sync_tables(database, table_items, removed_tables=[])
+        await _mark_vector_synced(db, database, "vector_fingerprint", table_hashes)
+    except Exception as exc:
+        logger.warning("表级向量全量重灌失败：%s", exc)
+        vector_error += "table: %s; " % exc
+
+    try:
+        vector["column"] = await column_index.sync_columns(
+            database, column_items, removed_tables=[]
+        )
+        await _mark_vector_synced(db, database, "column_vector_fingerprint", column_hashes)
+    except Exception as exc:
+        logger.warning("字段级向量全量重灌失败：%s", exc)
+        vector_error += "column: %s; " % exc
+
     return {
         "database": database,
-        "table_count": len(items),
-        "vector": vector_result,
+        "table_count": len(table_items),
+        "vector": vector,
+        "vector_error": vector_error,
     }
 
 

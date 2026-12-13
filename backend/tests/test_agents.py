@@ -42,7 +42,7 @@ def test_routes_are_registered():
 
 
 def test_read_is_login_scoped():
-    route = next(r for r in _all_routes() if r.path == "/agents" and "GET" in r.methods)
+    route = next(r for r in _all_routes() if r.path == "/agents" and "GET" in (r.methods or ()))
     deps = _dependency_names(route)
     assert "get_current_user" in deps
     assert "get_current_admin" not in deps, "普通用户也要能看到有哪些 agent"
@@ -57,7 +57,7 @@ def test_writes_are_admin_scoped():
         ("/agents/{agent_id}/prompts/{version}/activate", "POST"),
     ]
     for path, method in cases:
-        route = next(r for r in _all_routes() if r.path == path and method in r.methods)
+        route = next(r for r in _all_routes() if r.path == path and method in (r.methods or ()))
         deps = _dependency_names(route)
         assert "get_current_admin" in deps, f"{method} {path} 必须是管理员接口"
 

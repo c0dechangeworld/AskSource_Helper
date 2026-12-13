@@ -2,8 +2,20 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.session.router as session_router
+from app.identity import CurrentUser
+
+
+def _session(db: Any) -> AsyncSession:
+    return cast(AsyncSession, db)
+
+
+def _user(user: Any) -> CurrentUser:
+    return cast(CurrentUser, user)
 
 
 def test_context_usage_endpoint_calls_service(monkeypatch):
@@ -33,8 +45,8 @@ def test_context_usage_endpoint_calls_service(monkeypatch):
         session_router.context_usage(
             session_id=7,
             context_size=200000,
-            current_user=SimpleNamespace(id=1),
-            db=object(),
+            current_user=_user(SimpleNamespace(id=1)),
+            db=_session(object()),
         )
     )
 
@@ -94,8 +106,8 @@ def test_compact_endpoint_calls_compactor_and_returns_usage(monkeypatch):
         session_router.compact_history(
             session_id=7,
             context_size=123456,
-            current_user=SimpleNamespace(id=1),
-            db=FakeDb(),
+            current_user=_user(SimpleNamespace(id=1)),
+            db=_session(FakeDb()),
         )
     )
 

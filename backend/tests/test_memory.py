@@ -1,9 +1,17 @@
 import asyncio
+from typing import Any, cast
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.memory.models import AgentMemory
 from app.memory.pipeline import has_strong_signal
 from app.memory.schemas import MemoryCreate
 from app.memory.service import content_hash, create_memory, similarity
+
+
+def _as_session(db: Any) -> AsyncSession:
+    """FakeDb 只实现被调到的方法，cast 让类型检查通过，运行期仍是替身。"""
+    return cast(AsyncSession, db)
 
 
 def test_agent_memory_has_planned_columns():
@@ -98,7 +106,7 @@ def test_create_memory_exact_duplicate_returns_existing():
     db = FakeDb(scalar_row=existing)
     row = asyncio.run(
         create_memory(
-            db,
+            _as_session(db),
             1,
             2,
             MemoryCreate(content="用户用 Python", type="fact"),
@@ -123,7 +131,7 @@ def test_create_memory_near_duplicate_updates_instead_of_add():
     db = FakeDb(rows=[near])
     row = asyncio.run(
         create_memory(
-            db,
+            _as_session(db),
             1,
             2,
             MemoryCreate(content="用户偏好 Python 3.12", type="preference", importance=0.9),

@@ -8,6 +8,7 @@ build() 吃任意有同名属性的行对象，所以这里用 SimpleNamespace �
 import asyncio
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -20,6 +21,7 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.tools import BaseTool
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import ChatConfigError, ChatManager, ModelAgent
 from app.chat import chat_manager as chat_manager_module
@@ -233,7 +235,10 @@ def test_cold_get_builds_the_pool_once(monkeypatch):
     monkeypatch.setattr(ChatManager, "load", classmethod(fake_load))
 
     async def run():
-        return await asyncio.gather(ChatManager.get(None), ChatManager.get(None))
+        return await asyncio.gather(
+            ChatManager.get(cast(AsyncSession, None)),
+            ChatManager.get(cast(AsyncSession, None)),
+        )
 
     try:
         first, second = asyncio.run(run())
@@ -358,6 +363,7 @@ def test_stream_drops_stored_system_messages(monkeypatch):
     systems = [m for m in sent if isinstance(m, SystemMessage)]
     assert len(systems) == 1, "只该有本轮注入的那一条 system"
     # 注入的就是调用方/默认提示词，不再二次拼日期；这里断言以默认提示词开头
+    assert isinstance(systems[0].content, str)
     assert systems[0].content.startswith(DEFAULT_SYSTEM_PROMPT)
     assert sent[0] is systems[0], "system 必须在上下文头部"
     # 业务消息不能被误删

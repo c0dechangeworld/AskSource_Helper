@@ -2,10 +2,18 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
+
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents import service as agent_service
 from app.context import usage as usage_module
 from app.session import service as session_service
+
+
+def _session(db: Any) -> AsyncSession:
+    """测试替身/占位对象不是真 session，cast 让类型检查通过，运行期行为不变。"""
+    return cast(AsyncSession, db)
 
 
 def test_estimated_usage_includes_active_system_prompt(monkeypatch):
@@ -30,7 +38,7 @@ def test_estimated_usage_includes_active_system_prompt(monkeypatch):
     monkeypatch.setattr(session_service, "load_latest_usage_turn", fake_load_latest_usage_turn)
     monkeypatch.setattr(agent_service, "resolve_agent", fake_resolve_agent)
 
-    out = asyncio.run(usage_module.get_context_usage(object(), 1, context_size=200000))
+    out = asyncio.run(usage_module.get_context_usage(_session(object()), 1, context_size=200000))
 
     from app.context.token_counter import estimate_text_tokens
 
@@ -58,7 +66,7 @@ def test_api_snapshot_takes_priority(monkeypatch):
     monkeypatch.setattr(session_service, "load_latest_usage_turn", fake_load_latest_usage_turn)
     monkeypatch.setattr(agent_service, "resolve_agent", fake_resolve_agent)
 
-    out = asyncio.run(usage_module.get_context_usage(object(), 1, context_size=200000))
+    out = asyncio.run(usage_module.get_context_usage(_session(object()), 1, context_size=200000))
 
     assert out["source"] == "api"
     assert out["used_tokens"] == 3500
@@ -79,7 +87,7 @@ def test_invalidate_usage_snapshots_clears_last_tokens_only():
         async def scalars(self, _query):
             return FakeResult()
 
-    cleared = asyncio.run(session_service.invalidate_usage_snapshots(FakeDb(), 7))
+    cleared = asyncio.run(session_service.invalidate_usage_snapshots(_session(FakeDb()), 7))
 
     assert cleared == 2
     assert [(t.last_input_tokens, t.last_output_tokens) for t in turns] == [(0, 0), (0, 0)]
@@ -118,7 +126,7 @@ def test_mark_summarized_invalidates_usage_snapshots(monkeypatch):
 
     asyncio.run(
         session_service.mark_summarized(
-            FakeDb(), 7, 1, message_ids={1}, summary="摘要"
+            _session(FakeDb()), 7, 1, message_ids={1}, summary="摘要"
         )
     )
 

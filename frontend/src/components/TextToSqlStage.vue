@@ -85,9 +85,14 @@ async function doRefresh(): Promise<void> {
       // 画像已更新，但向量库这一步失败：必须让人看见，否则检索会缺表
       noticeOk.value = false
       refreshNotice.value = `${summary}；但向量同步失败：${result.vector_error}`
-    } else if (result.vector.documents) {
+    } else if (
+      result.vector.documents ||
+      result.vector.column?.documents ||
+      result.vector.removed_tables
+    ) {
+      // removed_tables 不能省：只删表不写文档时 documents 为 0，不加会误报「结构无变化」
       noticeOk.value = true
-      refreshNotice.value = `${summary}；已同步 ${result.vector.tables} 张表 / ${result.vector.documents} 条文档到 ${result.vector.collection}`
+      refreshNotice.value = `${summary}；已同步 ${result.vector.tables} 张表 / ${result.vector.documents} 条表文档 + ${result.vector.column?.documents ?? 0} 条字段文档到 ${result.vector.collection}`
     } else {
       noticeOk.value = true
       refreshNotice.value = `${summary}；结构无变化，向量库无需更新`

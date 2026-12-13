@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import operator
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, NotRequired, TypedDict
 
 __all__ = [
     "STEP_SQL",
@@ -73,23 +73,23 @@ MAX_TOTAL_STEPS = 16
 RECURSION_LIMIT = 40
 
 
-class PlanStep(TypedDict, total=False):
+class PlanStep(TypedDict):
     """计划中的一步。
 
-    id / kind / goal / tables / note 由 plan 节点写入；
-    status / attempt / result / error / artifacts 由执行节点更新。
+    id / kind / goal / status / attempt 由 new_step 一次性给全（四个执行字段决定路由），
+    tables / note / result / error / artifacts 按其用途由 plan 或执行节点补充。
     """
 
     id: int
     kind: str          # STEP_SQL | STEP_CODE
     goal: str          # 自包含的执行目标（表名、字段、口径、时间范围）
-    tables: list[str]  # 涉及的表，供 code 步写进任务书背景
-    note: str          # 依赖关系或口径说明
     status: str        # STATUS_*
     attempt: int       # 已尝试次数，从 1 开始
-    result: str        # 给上级看的结论（已脱敏）
-    error: str
-    artifacts: list[dict[str, Any]]
+    tables: NotRequired[list[str]]  # 涉及的表，供 code 步写进任务书背景
+    note: NotRequired[str]          # 依赖关系或口径说明
+    result: NotRequired[str]        # 给上级看的结论（已脱敏）
+    error: NotRequired[str]
+    artifacts: NotRequired[list[dict[str, Any]]]
 
 
 class OrchestratorState(TypedDict, total=False):

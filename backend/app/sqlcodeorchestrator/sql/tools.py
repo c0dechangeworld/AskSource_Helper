@@ -2,14 +2,14 @@
 
 分工：
 - app/sqlcodeorchestrator/sql/service.py —— 画像的读库实现（表清单 / 单表 / 整库）
-- app/sqlcodeorchestrator/sql/vector_index.py —— 表文档的 Milvus 混合检索
+- app/sqlcodeorchestrator/sql/recall.py —— 两级召回（先表结构、再字段结构）
 - app/sqlcodeorchestrator/sql/profiler.py —— 脱敏与标识符转义
 - 本文件 —— 模型看到什么：工具名、description、入参、返回文本
 
 四个工具构成一个闭环：
 1. texttosql_list_tables   先看有哪些表，决定下一张要看的表或检索词；
 2. texttosql_describe_table 看单表画像（字段 / 枚举 / 关联 / 样例）；
-3. texttosql_search_docs   混合检索表文档（向量 + BM25），问题跨表或不清楚表名时用；
+3. texttosql_search_docs   两级召回定位表与字段，问题跨表或不清楚表名时用；
 4. texttosql_query         对目标库执行只读 SELECT，拿真实数据回答。
 
 安全边界（query）：
@@ -35,8 +35,8 @@ from sqlalchemy import text
 from app.database import AsyncSessionLocal
 from app.graph.tools import ToolCategory, register_tool
 
+from . import recall
 from . import service as texttosql_service
-from . import vector_index
 from .config import get_target_database, get_target_url
 from .profiler import mask_value
 from .render import render_table
@@ -48,8 +48,14 @@ logger = logging.getLogger(__name__)
 # 单表画像正文送给模型的上限：一张表的 Markdown 通常 1~3k 字，
 # 再长就别整份塞了 —— 工具结果会留在消息里，之后每轮都要重发。
 PROFILE_TEXT_LIMIT = 6000
-# 检索命中后，每张表最多附多少字画像片段
-SEARCH_SNIPPET_LIMIT = 800
+# 两级召回结果整段预算与单行上限：命中结果会留在消息里反复重发
+RECALL_TEXT_LIMIT = 4000
+TABLE_HEAD_LIMIT = 160
+TABLE_COMMENT_LIMIT = 80
+FIELD_LINE_LIMIT = 140
+FIELD_PER_TABLE = 5
+TRUNCATED_NOTE = "…（结果已截断，可用 texttosql_describe_table 看完整字段）"
+_MATCH_HEADER = "   匹配字段："
 # 一次查询最多返回多少行，以及单行单元格的展示上限
 QUERY_ROW_LIMIT = 50
 QUERY_CELL_LIMIT = 80
@@ -158,6 +164,82 @@ def _format_rows(rows: list[dict[str, Any]], table: str = "*") -> str:
     for index, row in enumerate(rows, start=1):
         pairs = "; ".join("%s=%s" % (name, _cell(row.get(name), name, table)) for name in columns)
         lines.append("[%d] %s" % (index, pairs))
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- 两级召回渲染
+
+
+def _format_field_line(field_hit: "recall.FieldHit") -> str:
+    detail = (field_hit.comment or field_hit.text.replace("\n", " ")).strip()
+    line = "   - %s (%s)：%s  [%.2f]" % (
+        field_hit.column,
+        field_hit.data_type,
+        detail,
+        field_hit.score,
+    )
+    return line[:FIELD_LINE_LIMIT]
+
+
+def _format_recall(query: str, hits: list["recall.TableHit"]) -> str:
+    """把两级召回结果压成有预算上限的文本：表头 + 命中字段 + 表说明。"""
+    header = "检索「%s」命中 %d 张表（表级 + 字段级合并）：" % (query, len(hits))
+    lines = [header]
+    used = len(header)
+    truncated = False
+
+    for index, hit in enumerate(hits, start=1):
+        # 先截表名/注释再拼分数，保证 [0.93] 不会被 TABLE_HEAD_LIMIT 裁掉。
+        # 预留 12 而不是 10：head = "%d. "（最多 4 字符）+ name + "  [%.2f]"（8 字符），
+        # 两位序号时 4 + 8 = 12，留 10 会让 head 超出 TABLE_HEAD_LIMIT 两个字符
+        comment = (hit.comment or "")[:TABLE_COMMENT_LIMIT]
+        name = hit.table + (" —— " + comment if comment else "")
+        name = name[: max(1, TABLE_HEAD_LIMIT - 12)]
+        head = "%d. %s  [%.2f]" % (index, name, hit.final_score)
+
+        field_lines = [_format_field_line(item) for item in hit.fields[:FIELD_PER_TABLE]]
+        summary_line = ""
+        if hit.summary:
+            summary_line = ("   表说明：%s" % hit.summary).replace("\n", "；")
+            summary_line = summary_line[: FIELD_LINE_LIMIT * 2]
+
+        # 单表超过预算时至少保留表头 + 前 2 个字段；连这个都放不下就整体停止
+        must_use = len(head) + 1 + sum(len(line) + 1 for line in field_lines[:2])
+        if field_lines:
+            must_use += len(_MATCH_HEADER) + 1
+        elif summary_line:
+            must_use += len(summary_line) + 1
+        if used + must_use > RECALL_TEXT_LIMIT:
+            truncated = True
+            break
+
+        lines.append(head)
+        used += len(head) + 1
+
+        if field_lines:
+            lines.append(_MATCH_HEADER)
+            used += len(_MATCH_HEADER) + 1
+            for line in field_lines:
+                if used + len(line) + 1 > RECALL_TEXT_LIMIT:
+                    truncated = True
+                    break
+                lines.append(line)
+                used += len(line) + 1
+
+        if truncated:
+            break
+
+        # 表说明放在字段列表之后，换行压成分号
+        if summary_line:
+            if used + len(summary_line) + 1 <= RECALL_TEXT_LIMIT:
+                lines.append(summary_line)
+                used += len(summary_line) + 1
+            else:
+                truncated = True
+                break
+
+    if truncated:
+        lines.append(TRUNCATED_NOTE)
     return "\n".join(lines)
 
 
@@ -484,12 +566,12 @@ class TextToSqlDescribeTableTool(BaseTool):
     example='texttosql_search_docs(query="订单与客户关联", limit=3)',
 )
 class TextToSqlSearchDocsTool(BaseTool):
-    """在表描述文档上做稠密 + BM25 混合检索。"""
+    """先表结构、再字段结构的两级召回。"""
 
     name: str = "texttosql_search_docs"
     description: str = (
-        "混合检索表描述文档（向量语义 + BM25 关键词，服务端 RRF 融合），"
-        "返回最相关的若干张表的画像片段；结果是表级去重后的。"
+        "先按业务含义召回表结构，再在候选表内召回字段结构，"
+        "合并后返回最相关的表与命中字段。"
         "口语化的业务问题是首选入口：用户按单据名、业务口径描述要查的金额、数量、"
         "时间范围时，先用本工具定位表，不要先列全表；"
         "术语、字段名、表名这类精确词同样能命中。"
@@ -520,10 +602,9 @@ class TextToSqlSearchDocsTool(BaseTool):
         count = max(1, min(count, 6))
 
         try:
-            hits = await vector_index.search_table_docs(
-                query, get_target_database(), limit=count
-            )
+            hits = await recall.search(query, get_target_database(), limit=count)
         except Exception as exc:
+            # 任何一级抛错都在这里落地成说明文本，不往 ReAct 图外冒
             return (
                 "表文档检索失败：%s。可先用 texttosql_list_tables 看清表名，"
                 "再用 texttosql_describe_table 确认字段（这是降级路径，不是首选）。" % exc
@@ -534,17 +615,7 @@ class TextToSqlSearchDocsTool(BaseTool):
                 "没有检索到相关表文档。先换个更贴近表注释的说法再检索一次；"
                 "仍无结果时再用 texttosql_list_tables 看全表清单。"
             )
-
-        lines = ["检索「%s」命中 %d 张表：" % (query, len(hits))]
-        for hit in hits:
-            table = str(hit.get("table_name") or "")
-            comment = str(hit.get("table_comment") or "")
-            text_body = str(hit.get("profile_text") or "")
-            head = "- %s%s" % (table, "：" + comment if comment else "")
-            if text_body:
-                head += "\n  " + text_body[:SEARCH_SNIPPET_LIMIT].replace("\n", "\n  ")
-            lines.append(head)
-        return "\n".join(lines)
+        return _format_recall(query, hits)
 
     def _run(self, query: str, limit: int = 3) -> str:  # type: ignore[override]
         return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"

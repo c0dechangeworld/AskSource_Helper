@@ -6,8 +6,22 @@ import inspect
 import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any, cast
+
+from mcp.types import TextContent
 
 from codereact import masking, rendering, sandbox, server, service
+
+
+def _texts(content: Any) -> list[str]:
+    """MCP 的 content 是文本/图片/资源块的联合类型，断言只看文本块。"""
+    return [block.text for block in content if isinstance(block, TextContent)]
+
+
+def _meta(tool: Any) -> dict[str, Any]:
+    """工具 meta 是可选的，用例断言前先确认存在。"""
+    assert tool.meta is not None
+    return tool.meta
 
 
 def test_get_artifact_lists_and_inlines_within_session(tmp_path, monkeypatch):
@@ -127,7 +141,7 @@ def test_server_run_code_separates_text_and_structured_result(monkeypatch):
     finally:
         server._SESSION_ID.reset(token)
 
-    assert [block.text for block in out.content] == ["RENDERED"]
+    assert _texts(out.content) == ["RENDERED"]
     assert out.structured_content == {"ok": True, "run_id": "r1"}
     assert out.is_error is False
     assert seen == {"code": "print(1)", "timeout_s": 7, "session_id": "s1"}
@@ -157,12 +171,12 @@ def test_mcp_tool_meta_marks_kinds():
 
     tools = {tool.name: tool for tool in asyncio.run(server.mcp.list_tools())}
 
-    assert tools["run_code"].meta["codereact/kind"] == "run"
+    assert _meta(tools["run_code"])["codereact/kind"] == "run"
     describe = tools["describe_dataset"]
-    assert describe.meta["codereact/kind"] == "describe"
+    assert _meta(describe)["codereact/kind"] == "describe"
     assert set(describe.input_schema["properties"]) == {"table"}
     assert "keyword" not in describe.input_schema["properties"]
-    assert tools["get_artifact"].meta["codereact/kind"] == "artifact"
+    assert _meta(tools["get_artifact"])["codereact/kind"] == "artifact"
     # 会话是传输上下文，不该出现在模型可见的参数里
     assert "session_id" not in tools["run_code"].input_schema["properties"]
 
@@ -186,7 +200,7 @@ def test_mcp_client_receives_text_and_structured_content(monkeypatch):
     result = asyncio.run(call())
 
     assert result.is_error is False
-    assert [block.text for block in result.content] == ["R"]
+    assert _texts(result.content) == ["R"]
     assert result.structured_content == {"ok": True, "n": 1}
 
 
@@ -212,7 +226,7 @@ def test_streamable_http_requires_bearer_and_serves_structured_result(monkeypatc
         headers = {"Authorization": header, "X-CodeReAct-Session": "s1"} if header else {}
         async with inner.router.lifespan_context(inner):
             async with httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=app),
+                transport=httpx2.ASGITransport(app=cast(Any, app)),
                 base_url="http://127.0.0.1",
                 headers=headers,
             ) as http_client:
@@ -225,13 +239,13 @@ def test_streamable_http_requires_bearer_and_serves_structured_result(monkeypatc
 
     status, result, listed = asyncio.run(call("Bearer s3cret"))
     assert status == 200
-    assert [b.text for b in result.content] == ["R"]
+    assert _texts(result.content) == ["R"]
     assert result.structured_content == {"ok": True, "n": 1}
     # 会话标识经传输头进了 ContextVar，工具执行时读到同一个值
     assert seen["session_id"] == "s1"
     # meta 与 schema 都过得了线上传输：客户端据此做策略，不靠本地写死
-    assert listed["run_code"].meta["codereact/kind"] == "run"
-    assert listed["get_artifact"].meta["codereact/kind"] == "artifact"
+    assert _meta(listed["run_code"])["codereact/kind"] == "run"
+    assert _meta(listed["get_artifact"])["codereact/kind"] == "artifact"
     assert "session_id" not in listed["run_code"].input_schema["properties"]
 
     async def unauthenticated():
@@ -239,7 +253,7 @@ def test_streamable_http_requires_bearer_and_serves_structured_result(monkeypatc
         app = server._BearerAuthApp(inner, "s3cret")
         async with inner.router.lifespan_context(inner):
             async with httpx2.AsyncClient(
-                transport=httpx2.ASGITransport(app=app), base_url="http://127.0.0.1"
+                transport=httpx2.ASGITransport(app=cast(Any, app)), base_url="http://127.0.0.1"
             ) as http_client:
                 return await http_client.get("/health")
 

@@ -113,6 +113,7 @@ def test_defaults_are_a_plain_auto_mounting_tool():
     _make("plain_probe")
     try:
         spec = get_tool_spec("plain_probe")
+        assert spec is not None, "刚注册的工具必须能取回 spec"
         assert spec.category == ToolCategory.CORE.value
         assert spec.icon == "wrench"
         assert spec.label == "plain_probe", "没声明中文名时回退到工具名"

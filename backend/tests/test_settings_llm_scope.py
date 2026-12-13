@@ -38,7 +38,7 @@ def _all_routes():
 
 def _route(path: str, method: str) -> APIRoute:
     for r in _all_routes():
-        if r.path == path and method in r.methods:
+        if r.path == path and method in (r.methods or ()):
             return r
     raise AssertionError(f"未找到路由 {method} {path}")
 

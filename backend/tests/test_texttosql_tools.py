@@ -20,7 +20,7 @@ from app.sqlcodeorchestrator.sql.tools import (
     _validate_readonly,
     _wrap_sql,
 )
-from app.sqlcodeorchestrator.sql.vector_index import _merge_table_chunks, _rrf_fuse
+from app.sqlcodeorchestrator.sql.recall import merge_recall
 
 TOOL_NAMES = {
     "texttosql_list_tables",
@@ -125,35 +125,37 @@ def test_wrap_sql_keeps_smaller_inner_limit_and_appends_when_absent():
     assert _wrap_sql("SELECT * FROM po_order", 20).endswith("LIMIT 20")
 
 
-def test_rrf_fuse_dedupes_tables_and_keeps_chunks():
-    dense = [
-        {"table_name": "po_order", "profile_text": "part1", "table_comment": "订单"},
-        {"table_name": "po_customer", "profile_text": "c1", "table_comment": "客户"},
+def test_merge_recall_dedupes_tables_and_keeps_field_evidence():
+    """一级按 RRF 顺序给表排名分，二级命中只在候选表内生效，同表同列只算一次。"""
+    tables = [
+        {"table_name": "po_order", "table_comment": "订单", "summary_text": "表 po_order"},
+        {"table_name": "po_customer", "table_comment": "客户", "summary_text": "表 po_customer"},
     ]
-    sparse = [
-        {"table_name": "po_order", "profile_text": "part2"},
-        {"table_name": "po_order", "profile_text": "part2"},
-        {"table_name": "po_line", "profile_text": "l1"},
+    fields = [
+        {"table_name": "po_order", "column_name": "bill_no", "column_kind": "business",
+         "column_comment": "单据编号", "data_type": "varchar(50)"},
+        {"table_name": "po_order", "column_name": "bill_no", "column_kind": "business",
+         "column_comment": "单据编号", "data_type": "varchar(50)"},
+        {"table_name": "po_line", "column_name": "qty", "column_kind": "business",
+         "column_comment": "数量", "data_type": "decimal(12,2)"},
     ]
-    fused = _rrf_fuse(dense, sparse, limit=2)
-    assert [row["table_name"] for row in fused] == ["po_order", "po_customer"]
-    order = fused[0]
-    assert "part1" in order["profile_text"] and "part2" in order["profile_text"]
-    assert order["profile_text"].count("part2") == 1
-    assert order["score"] > 0
+    hits = merge_recall(tables, fields, limit=2)
+    assert [hit.table for hit in hits] == ["po_order", "po_customer"]
+    order = hits[0]
+    # 重复命中只算一次；不在候选表里的 po_line 直接丢弃
+    assert [item.column for item in order.fields] == ["bill_no"]
+    assert order.fields[0].score == 1.0
+    assert hits[1].fields == []
 
 
-def test_merge_table_chunks_joins_same_table_and_stops_at_limit():
-    hits = [
-        {"table_name": "po_order", "profile_text": "seg1", "table_comment": "订单"},
-        {"table_name": "po_customer", "profile_text": "c1", "table_comment": "客户"},
-        {"table_name": "po_order", "profile_text": "seg2", "table_comment": "订单"},
-        {"table_name": "po_order", "profile_text": "seg1", "table_comment": "订单"},
+def test_merge_recall_stops_at_limit():
+    tables = [
+        {"table_name": "po_order", "table_comment": "订单"},
+        {"table_name": "po_customer", "table_comment": "客户"},
+        {"table_name": "po_line", "table_comment": "明细"},
     ]
-    merged = _merge_table_chunks(hits, limit=2)
-    assert [row["table_name"] for row in merged] == ["po_order", "po_customer"]
-    assert merged[0]["profile_text"] == "seg1\nseg2"
-    assert merged[0]["table_comment"] == "订单"
+    hits = merge_recall(tables, [], limit=2)
+    assert [hit.table for hit in hits] == ["po_order", "po_customer"]
 
 
 # ---------------------------------------------------------------- 结果格式化
@@ -210,10 +212,10 @@ def test_query_tool_executes_select_through_engine(monkeypatch):
     class _FakeEngine:
         def connect(self):
             class _Ctx:
-                async def __aenter__(self_inner):
+                async def __aenter__(self):
                     return conn
 
-                async def __aexit__(self_inner, *exc):
+                async def __aexit__(self, *exc):
                     return False
 
             return _Ctx()

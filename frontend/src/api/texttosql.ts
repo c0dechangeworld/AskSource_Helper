@@ -192,6 +192,8 @@ export interface VectorSyncResult {
   documents?: number
   removed_tables?: number
   embedding?: string
+  /** 字段级索引（texttosql_column_docs_v1）的同步摘要；表级失败不影响字段级 */
+  column?: { collection?: string; tables?: number; documents?: number; removed_tables?: number }
 }
 
 /** POST /texttosql/refresh：重建描述 + 按变动增量同步向量库（仅管理员） */
@@ -218,7 +220,13 @@ export function refreshProfile(): Promise<RefreshResult> {
 }
 
 /** POST /texttosql/vector-index：不扫库，把已有画像全量重灌向量库（仅管理员） */
-export function rebuildVectorIndex(): Promise<{ database: string; table_count: number; vector: VectorSyncResult }> {
+export function rebuildVectorIndex(): Promise<{
+  database: string
+  table_count: number
+  vector: VectorSyncResult
+  /** 两级各自失败时的错误摘要；空串表示都成功 */
+  vector_error?: string
+}> {
   return request('/texttosql/vector-index', { method: 'POST', withAuth: true })
 }
 

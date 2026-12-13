@@ -46,8 +46,9 @@ class FakeClient:
         sent = {"url": url, "body": kwargs.get("json"), "headers": headers}
         type(self).sent = sent
         type(self).sent_all.append(sent)
-        if type(self).error is not None:
-            raise type(self).error
+        error = type(self).error
+        if error is not None:
+            raise error
         return type(self).response
 
 

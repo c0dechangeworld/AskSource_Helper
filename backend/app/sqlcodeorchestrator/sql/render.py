@@ -11,6 +11,176 @@ import json
 
 from .schemas import DatabaseProfile, TableProfile
 
+# ---------------------------------------------------------------- 两级召回文档
+
+# 一级表摘要 / 二级字段文档的字符上限（入库前还会按字节上限再截一次）
+SUMMARY_MAX_CHARS = 1200
+COLUMN_DOC_MAX_CHARS = 800
+SUMMARY_MAX_FIELDS = 10
+SUMMARY_MAX_RELATIONS = 8
+
+# 注释里命中这些词的字段优先进入「关键字段」
+_BUSINESS_HINTS = (
+    "金额", "数量", "单价", "状态", "类型", "单号", "编号", "名称",
+    "日期", "时间", "客户", "供应商", "仓库", "部门", "物料", "批次",
+)
+
+_TECHNICAL_COLUMNS = frozenset({
+    "id", "created_at", "updated_at", "create_time", "update_time",
+    "deleted", "is_deleted", "version", "tenant_id",
+})
+
+
+def column_kind(column) -> str:
+    """字段分类：relation 优先，其次技术字段，其余按业务字段。
+
+    技术字段名单里的 id 仍算 technical；order_no 这类不在名单里的业务主键
+    归 business，是高频检索目标。
+    """
+    if column.is_foreign:
+        return "relation"
+    if column.name.lower() in _TECHNICAL_COLUMNS:
+        return "technical"
+    return "business"
+
+
+def _clip_text(text: str, limit: int) -> str:
+    text = text.strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _summary_fields(profile: TableProfile) -> list:
+    """选出最能代表这张表的字段，最多 SUMMARY_MAX_FIELDS 个。"""
+    picked: list = []
+    seen: set[str] = set()
+
+    def add(column) -> None:
+        # 主键已单独写在「主键」行；只有主键同时是关联字段时才在关键字段里保留
+        if column.is_primary and not column.is_foreign:
+            return
+        if column.name not in seen:
+            seen.add(column.name)
+            picked.append(column)
+
+    for column in sorted(profile.columns, key=lambda item: item.name):  # 关联字段优先
+        if column.is_foreign:
+            add(column)
+    for column in sorted(profile.columns, key=lambda item: item.name):  # 有枚举说明的业务字段
+        if column.enum_hint and column_kind(column) != "technical":
+            add(column)
+    for column in sorted(profile.columns, key=lambda item: item.name):  # 注释命中业务词
+        comment = column.comment or ""
+        if column_kind(column) != "technical" and any(
+            word in comment for word in _BUSINESS_HINTS
+        ):
+            add(column)
+    for column in sorted(profile.columns, key=lambda item: item.name):  # 兜底补足
+        # 必须用 column_kind() 而不是 `name not in _TECHNICAL_COLUMNS`：
+        # 两个判据对「既是外键、名字又在技术名单里」的字段（如 tenant_id）结论相反，
+        # 混用会让 technical 名单扩容时出现漏判
+        if column_kind(column) != "technical":
+            add(column)
+    return picked[:SUMMARY_MAX_FIELDS]
+
+
+def _summary_field_label(column) -> str:
+    """关键字段的展示文本：注释（缺失时用类型）+ 枚举说明。"""
+    detail = (column.comment or column.data_type).rstrip("。")
+    if column.enum_hint:
+        detail = "%s %s" % (detail, column.enum_hint)
+    return "%s(%s)" % (column.name, detail)
+
+
+def render_table_summary(profile: TableProfile) -> str:
+    """一级召回用的精简表描述：只讲表是什么、主键、关键字段、关联。
+
+    不放完整字段清单、枚举分布、抽样值、行数与时间范围：这些是数据维度，
+    每天变化会让内容哈希无意义抖动，样例还会随文档发给外部 embedding 服务。
+    """
+    title_summary = (
+        "%s —— %s" % (profile.table, profile.comment)
+        if profile.comment
+        else profile.table
+    )
+    lines = ["表 %s" % title_summary]
+    # profiler 生成的 summary 就是「表名 —— 表注释」，与标题相同；
+    # 只有 summary 变成真正的业务描述句时才输出，避免同一句注释被 BM25 算两遍
+    if profile.comment and profile.summary and profile.summary != title_summary:
+        lines.append("业务：%s" % profile.summary.rstrip("。"))
+    if profile.primary_key:
+        lines.append("主键：%s" % "、".join(profile.primary_key))
+
+    fields = _summary_fields(profile)
+    if fields:
+        lines.append(
+            "关键字段：%s"
+            % "、".join(_summary_field_label(column) for column in fields)
+        )
+
+    if profile.relations:
+        # 按目标表/列排序，不沿用 infer_relations 的 confidence 顺序：
+        # 置信度由数据重叠算出，每天可能变，会改变关联行顺序导致表级哈希抖动
+        relations = sorted(
+            profile.relations,
+            key=lambda item: (item.target_table, item.target_column, item.column),
+        )[:SUMMARY_MAX_RELATIONS]
+        lines.append(
+            "关联：%s"
+            % "；".join(
+                "%s -> %s.%s"
+                % (relation.column, relation.target_table, relation.target_column)
+                for relation in relations
+            )
+        )
+    return _clip_text("\n".join(lines), SUMMARY_MAX_CHARS)
+
+
+def render_column_doc(profile: TableProfile, column) -> str:
+    """二级召回用的字段描述：自带表上下文，不写样例与枚举计数。"""
+    head = "表 %s%s 字段 %s" % (
+        profile.table,
+        "（%s）" % profile.comment.rstrip("。") if profile.comment else "",
+        column.name,
+    )
+    flags = [column.data_type]
+    if not column.nullable:
+        flags.append("非空")
+    if column.key:
+        flags.append("索引 " + column.key)
+    if column.default is not None and column.default != "":
+        flags.append("默认 " + str(column.default))
+    if column.extra:
+        flags.append(column.extra)
+
+    lines = [head, "类型：%s" % "，".join(flags)]
+    if column.comment:
+        lines.append("含义：%s" % column.comment.rstrip("。"))
+    if column.enum_hint:
+        lines.append("枚举：%s" % column.enum_hint)
+
+    relation = next(
+        (
+            item
+            for item in sorted(
+                profile.relations,
+                key=lambda rel: (rel.target_table, rel.target_column),
+            )
+            if item.column == column.name
+        ),
+        None,
+    )
+    if relation is not None:
+        lines.append(
+            "关联：%s -> %s.%s（%s）"
+            % (
+                relation.column,
+                relation.target_table,
+                relation.target_column,
+                "外键" if relation.kind == "foreign_key" else "推断关联",
+            )
+        )
+    return _clip_text("\n".join(lines), COLUMN_DOC_MAX_CHARS)
+
 
 def _column_line(column) -> str:
     """一行描述一个字段：`name` (类型, 非空[PRI])：中文注释 + 枚举/默认值"""

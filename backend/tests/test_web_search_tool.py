@@ -11,6 +11,7 @@
 """
 
 import asyncio
+from typing import Any
 
 import httpx
 import pytest
@@ -259,7 +260,7 @@ def test_parallel_search_calls_get_non_overlapping_citation_ranges():
 
 def test_tool_clamps_out_of_range_counts_instead_of_rejecting(monkeypatch):
     """模型传 99 / 0 / 非数字都得夹进合法区间，而不是先吃一次校验错误再重试"""
-    seen: list[int] = []
+    seen: list[Any] = []
 
     async def hit(query, *, max_results=None, **kwargs):
         seen.append(max_results)
