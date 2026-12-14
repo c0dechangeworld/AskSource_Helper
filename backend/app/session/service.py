@@ -176,6 +176,7 @@ async def append_message(
                 segment_id=call.get("segment_id"),
                 tool_name=call.get("tool_name", ""),
                 call_id=call.get("call_id", ""),
+                parent_call_id=call.get("parent_call_id", ""),
                 input_json=call.get("input") or {},
                 result_text=call.get("result") or "",
                 preview=call.get("preview") or "",

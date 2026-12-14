@@ -52,6 +52,7 @@
 import asyncio
 import logging
 import time
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
@@ -66,6 +67,7 @@ import app.tools  # noqa: F401
 from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
 from app.graph import ChatRuntimeContext, get_tool_spec, get_tools, tool_is_available
 from app.graph.stream_protocol import (
+    INTERNAL_RUN_TAG,
     ev_citations,
     ev_reasoning,
     ev_segment_start,
@@ -86,6 +88,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_SYSTEM_PROMPT = (
     "你是 AskSource 助手。回答要简洁、直接；"
     "需要外部信息或执行操作时优先调用已提供的工具，不要编造结果。"
+    "问题里出现“今年/今天/本月/最近”等相对时间时，先调用 current_datetime 取当前日期，"
+    "不要凭记忆假设年份。"
     "需要查数、对账、算指标或出表时，调用 data_orchestrator：把业务问题和已知口径"
     "（表名、字段、时间范围、含税与否、用户原话限定）写进 question / context，"
     "由它规划并执行 SQL 或代码步骤，不要自己拼 SQL、也不要自己写代码。"
@@ -523,6 +527,8 @@ class ModelAgent:
 
         system_prompt 省略时回落到 self.system_prompt，传空串表示本轮不带系统消息。
         调用方传入的是管理端已拼好的完整提示词，这里直接使用，不再二次拼装。
+        当天日期也不拼进任何消息（否则跨天继续会话时前缀缓存整段失效），
+        由模型在涉及相对时间时调 current_datetime 取。
         带 <message_summary> 的历史摘要 SystemMessage 会并入头部 system；
         其它历史 system 行仍丢掉：/sessions/{id}/messages 允许写 system 角色，
         留着就是两条 system 且一条不在头部，部分 OpenAI 兼容上游会直接 400。
@@ -534,7 +540,19 @@ class ModelAgent:
         """
         announced: set[str] = set()
         pending: dict[str, dict[str, Any]] = {}
+        # 工具内部（sql 步手工 ainvoke、代码子代理、Plan-ReAct 编排器）自己的模型调用
+        # 同样会冒 on_chat_model_stream。只有主代理的模型输出才是正文：记下正在跑的工具
+        # run_id，用事件的 parent_ids 判断某次模型调用是否发生在这个工具里，是就整帧丢掉，
+        # 否则计划 JSON、步骤结论这些中间产物会混进最终回复。
+        tool_runs: set[str] = set()
+        # 子级时间线：on_chat_model_end 时记下 call_id/入参（staged），on_tool_start 时领回并
+        # 据父链给 parent_call_id（active_tools：工具 run_id -> 配对键），前端据此缩进。
+        staged: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
+        active_tools: dict[str, str] = {}
         segment_id = 0
+        # 系统提示与本轮请求必须逐字节稳定：前缀缓存比对的是从第一个 token 起的最长公共前缀，
+        # 任何按天变化的字样（如当天日期）都不能拼进来，否则第二天接着昨天的会话聊，
+        # 历史全落在不同位置上、缓存整段失效。当前日期只由 current_datetime 工具提供。
         prompt = self.system_prompt if system_prompt is None else system_prompt
         head_parts = [prompt] if prompt else []
         turns: list[Any] = []
@@ -587,12 +605,37 @@ class ModelAgent:
         async for ev in self.agent.astream_events({"messages": messages}, **astream_kwargs):
             kind = ev["event"]
 
-            if kind == "on_chat_model_start":
+            if kind == "on_tool_start":
+                # 工具的「真正开始执行」：此刻 parent_ids 才带得全父链（含外层 data_orchestrator
+                # 那枚工具 run），所以 tool_start 事件改在这里发，徽标与层级一起齐备。
+                # call_id 与入参在 on_chat_model_end 已记进 staged，按工具名先进先出领回。
+                run_id = str(ev.get("run_id") or "")
+                name = ev.get("name") or ""
+                queue = staged.get(name)
+                item = queue.popleft() if queue else {"call_id": "", "key": name, "input": None}
+                key = item["key"]
+                tool_runs.add(run_id)
+                active_tools[run_id] = key
+                parent_key = ""
+                for pid in reversed(ev.get("parent_ids") or ()):
+                    pid = str(pid)
+                    if pid in active_tools and active_tools[pid] != key:
+                        parent_key = active_tools[pid]
+                        break
+                yield ev_tool_start(name, item["call_id"], item["input"], parent_key)
+
+            elif kind == "on_chat_model_start":
                 # 每次模型起一轮就是一个新 segment（工具执行后模型再起一轮也会命中这里）
                 segment_id += 1
                 yield ev_segment_start(segment_id)
 
             elif kind == "on_chat_model_stream":
+                # 工具内部的模型调用不是正文：parent_ids 命中外层工具 run，或子图自带
+                # INTERNAL_RUN_TAG（子图显式传 config 起跑时父链会断，只能靠 tag）
+                if INTERNAL_RUN_TAG in (ev.get("tags") or ()):
+                    continue
+                if any(pid in tool_runs for pid in ev.get("parent_ids") or ()):
+                    continue
                 chunk = (ev.get("data") or {}).get("chunk")
                 if not isinstance(chunk, AIMessageChunk):
                     continue
@@ -606,8 +649,8 @@ class ModelAgent:
 
             elif kind == "on_chat_model_end":
                 # 工具调用到此已装配成 {name, args, id}：call_id 与完整入参只有此刻同时齐备
-                # （模型流里的 tool_call_chunks 把 args 切成碎片、on_tool_start 又没有 tool_call_id），
-                # 故 tool_start 从这里发。工具执行紧贴在本事件之后，徽标不会因此迟亮。
+                # （模型流里的 tool_call_chunks 把 args 切成碎片、on_tool_start 又没有 tool_call_id）。
+                # 这里只登记，事件等 on_tool_start 再发（见上面的说明）。
                 out = (ev.get("data") or {}).get("output")
                 # usage_metadata 也是此刻才齐备（流式 chunk 的 usage 已由 langchain 聚合）；
                 # 上游不返回时为空，service 会回退到估算，不把它当错误。
@@ -625,9 +668,13 @@ class ModelAgent:
                             "name": name,
                             "call_id": call_id,
                         }
-                        yield ev_tool_start(name, call_id, call.get("args"))
+                        staged[name].append(
+                            {"call_id": call_id, "key": key, "input": call.get("args")}
+                        )
 
             elif kind == "on_tool_end":
+                tool_runs.discard(str(ev.get("run_id") or ""))
+                active_tools.pop(str(ev.get("run_id") or ""), None)
                 name = ev.get("name") or ""
                 output = (ev.get("data") or {}).get("output")
                 # tool_call_id 回指 on_chat_model_end 播报过的那次调用，前端据此配对翻状态
@@ -636,6 +683,17 @@ class ModelAgent:
                 state = pending.pop(call_id or name, None)
                 if state is None and call_id:
                     state = pending.pop(name, None)
+                if state is None and not call_id:
+                    # 子图里手工 ainvoke 的工具（sql 步那种直接调 tool.ainvoke）不会被 ToolNode
+                    # 包成 ToolMessage，output 是裸结果、没有 tool_call_id。此时按工具名领回最早
+                    # 一条未消费的播报，把 id 与起始时刻一起取回：否则 event 里 call_id 为空，
+                    # 前端会把「完成」配成一枚新徽标，原来那枚「执行中」永远转下去。
+                    for key, item in pending.items():
+                        if item.get("name") == name:
+                            state = pending.pop(key, None)
+                            break
+                    if state is not None:
+                        call_id = state.get("call_id") or ""
                 started_at = state.pop("started_at", None) if state else None
                 duration_ms = None if started_at is None else round((time.perf_counter() - started_at) * 1000)
                 # 正文只从 on_chat_model_stream 取，工具原文不会泄进正文（这里不涉及防泄漏）；

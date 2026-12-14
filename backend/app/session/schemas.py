@@ -46,6 +46,8 @@ class ToolCallOut(BaseModel):
     seq: int
     tool_name: str
     call_id: str
+    # 外层工具调用的配对键；空串=主代理直接调用，前端据此缩进时间线
+    parent_call_id: str = ""
     created_at: datetime
     turn_id: int | None = None
     segment_id: int | None = None

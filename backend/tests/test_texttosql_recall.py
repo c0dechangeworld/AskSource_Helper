@@ -7,6 +7,7 @@
 4. 工具渲染有预算上限，字段分数与表说明不被表头截断吃掉。
 """
 
+from app.sqlcodeorchestrator.sql.kind_judge import column_signature
 from app.sqlcodeorchestrator.sql.recall import merge_recall
 from app.sqlcodeorchestrator.sql.render import (
     column_kind,
@@ -16,6 +17,13 @@ from app.sqlcodeorchestrator.sql.render import (
 from app.sqlcodeorchestrator.sql.schemas import ColumnProfile, RelationProfile, TableProfile
 
 
+def _judged(column: ColumnProfile, kind: str) -> ColumnProfile:
+    """模拟判官已判定：写入 kind 与对应签名。"""
+    column.kind = kind
+    column.kind_signature = column_signature(column)
+    return column
+
+
 def _profile() -> TableProfile:
     return TableProfile(
         table="po_order",
@@ -23,9 +31,9 @@ def _profile() -> TableProfile:
         primary_key=["id"],
         columns=[
             ColumnProfile(name="id", data_type="bigint", comment="主键", is_primary=True),
-            ColumnProfile(name="order_no", data_type="varchar(32)", comment="采购订单号"),
+            _judged(ColumnProfile(name="order_no", data_type="varchar(32)", comment="采购订单号"), "business"),
             ColumnProfile(name="supplier_id", data_type="bigint", comment="供应商ID", is_foreign=True),
-            ColumnProfile(name="created_at", data_type="datetime", comment="创建时间"),
+            _judged(ColumnProfile(name="created_at", data_type="datetime", comment="创建时间"), "technical"),
         ],
         relations=[
             RelationProfile(
@@ -46,8 +54,19 @@ def test_render_table_summary_is_compact_and_has_no_samples():
     assert "supplier_id" in text
     assert "```json" not in text
     assert "业务：" not in text
-    assert "created_at" not in text      # technical 字段不因注释含「时间」混入关键字段
+    assert "created_at" not in text      # 判官判为 technical 的字段不进关键字段
     assert len(text) <= 1200
+
+
+def test_unjudged_columns_still_reach_the_summary():
+    """判官缺席（unknown）时字段不能被静默丢弃：宁可多进摘要，也不能检索不到。"""
+    profile = _profile()
+    for column in profile.columns:
+        column.kind = ""
+        column.kind_signature = ""
+    text = render_table_summary(profile)
+    assert "created_at" in text
+    assert "order_no" in text
 
 
 def test_render_table_summary_business_line_only_when_summary_differs():

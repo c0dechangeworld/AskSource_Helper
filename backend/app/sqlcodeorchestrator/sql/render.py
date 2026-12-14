@@ -25,23 +25,25 @@ _BUSINESS_HINTS = (
     "日期", "时间", "客户", "供应商", "仓库", "部门", "物料", "批次",
 )
 
-_TECHNICAL_COLUMNS = frozenset({
-    "id", "created_at", "updated_at", "create_time", "update_time",
-    "deleted", "is_deleted", "version", "tenant_id",
-})
+# kind_judge 判定结果里允许出现的类别；relation 由数据库事实（外键 / 推断关联）决定，
+# 不交给模型判。
+JUDGED_KINDS = ("business", "technical")
 
 
 def column_kind(column) -> str:
-    """字段分类：relation 优先，其次技术字段，其余按业务字段。
+    """字段分类：relation（数据库事实） > 判官缓存 > unknown。
 
-    技术字段名单里的 id 仍算 technical；order_no 这类不在名单里的业务主键
-    归 business，是高频检索目标。
+    不再有字段名黑名单兜底：判官失败时宁可返回 unknown 并告警，
+    也不要悄悄按命名规则猜——那正是要淘汰的启发式。
+    unknown 在下游按「非技术字段」处理（不进 technical 降权），
+    保证判官没跑过时字段仍可被检索到。
     """
     if column.is_foreign:
         return "relation"
-    if column.name.lower() in _TECHNICAL_COLUMNS:
-        return "technical"
-    return "business"
+    kind = (getattr(column, "kind", "") or "").strip().lower()
+    if kind in JUDGED_KINDS:
+        return kind
+    return "unknown"
 
 
 def _clip_text(text: str, limit: int) -> str:
@@ -50,7 +52,12 @@ def _clip_text(text: str, limit: int) -> str:
 
 
 def _summary_fields(profile: TableProfile) -> list:
-    """选出最能代表这张表的字段，最多 SUMMARY_MAX_FIELDS 个。"""
+    """选出最能代表这张表的字段，最多 SUMMARY_MAX_FIELDS 个。
+
+    排序意图：已判定的业务字段 > 未判定的字段 > 技术字段。
+    unknown 排在 technical 之前：判官没跑过时字段仍要能被检索到，
+    但不能让它们挤掉已确认的业务字段。
+    """
     picked: list = []
     seen: set[str] = set()
 
@@ -62,23 +69,27 @@ def _summary_fields(profile: TableProfile) -> list:
             seen.add(column.name)
             picked.append(column)
 
+    def is_business(column) -> bool:
+        return column_kind(column) == "business"
+
+    def is_not_technical(column) -> bool:
+        return column_kind(column) != "technical"
+
     for column in sorted(profile.columns, key=lambda item: item.name):  # 关联字段优先
         if column.is_foreign:
             add(column)
     for column in sorted(profile.columns, key=lambda item: item.name):  # 有枚举说明的业务字段
-        if column.enum_hint and column_kind(column) != "technical":
+        if column.enum_hint and is_not_technical(column):
             add(column)
     for column in sorted(profile.columns, key=lambda item: item.name):  # 注释命中业务词
         comment = column.comment or ""
-        if column_kind(column) != "technical" and any(
-            word in comment for word in _BUSINESS_HINTS
-        ):
+        if is_not_technical(column) and any(word in comment for word in _BUSINESS_HINTS):
             add(column)
-    for column in sorted(profile.columns, key=lambda item: item.name):  # 兜底补足
-        # 必须用 column_kind() 而不是 `name not in _TECHNICAL_COLUMNS`：
-        # 两个判据对「既是外键、名字又在技术名单里」的字段（如 tenant_id）结论相反，
-        # 混用会让 technical 名单扩容时出现漏判
-        if column_kind(column) != "technical":
+    for column in sorted(profile.columns, key=lambda item: item.name):  # 已判定的业务字段
+        if is_business(column):
+            add(column)
+    for column in sorted(profile.columns, key=lambda item: item.name):  # 未判定的字段兜底
+        if column_kind(column) == "unknown":
             add(column)
     return picked[:SUMMARY_MAX_FIELDS]
 

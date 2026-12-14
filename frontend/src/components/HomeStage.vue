@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChatMarkdown from './ChatMarkdown.vue'
 import SiteIcon from './SiteIcon.vue'
-import { useChat, type ChatMessage } from '../stores/chat'
+import { useChat, type AnalysisStep, type ChatMessage } from '../stores/chat'
 import { useUi } from '../stores/ui'
 import { useWorkspace } from '../stores/workspace'
 import { useAuth } from '../stores/auth'
@@ -333,6 +333,67 @@ function toggleReasoning(i: number, m: ChatMessage) {
   reasoningToggled.value[i] = !isReasoningOpen(i, m)
   // 重新展开时恢复跟滚（max 滚到底不会误触发上翻判定，无需重置）
   if (isReasoningOpen(i, m)) reasoningFollow.value[i] = true
+}
+
+/* ---------------- 分析过程时间线 ---------------- */
+
+/** 头部标题：执行中滚动计时，结束后固定为本轮总耗时；历史会话没有耗时就不显示 */
+function analysisTitle(m: ChatMessage): string {
+  const started = m.startedAtMs
+  const ms = m.streaming
+    ? Math.max(0, (now.value || Date.now()) - (started || now.value || Date.now()))
+    : m.elapsedMs
+  const secs = ms >= 1000 ? `${Math.round(ms / 1000)}s` : ''
+  return `${m.streaming ? '执行中' : '已完成'}${secs ? ` · ${secs}` : ''}`
+}
+
+/** 时间线一行：step + 缩进层级（父工具下的子调用缩一层） */
+interface StepRow {
+  step: AnalysisStep
+  depth: number
+}
+
+/** 按 parent 键算层级并保持到达顺序：父步骤一定先于子步骤入列，找不到父级就当顶层 */
+function stepRows(m: ChatMessage): StepRow[] {
+  const byKey = new Map<string, AnalysisStep>()
+  for (const st of m.steps) if (st.kind === 'tool') byKey.set(st.key, st)
+  const depthOf = (st: AnalysisStep, guard = 0): number => {
+    if (st.kind !== 'tool' || !st.parent || guard > 5) return 0
+    const parent = byKey.get(st.parent)
+    if (!parent || parent === st) return 0
+    return depthOf(parent, guard + 1) + 1
+  }
+  return m.steps.map((step) => ({ step, depth: depthOf(step) }))
+}
+
+/** 工具步的实时状态：按配对键回查 toolCalls，结束/缺记录都按完成处理 */
+function toolStateOf(m: ChatMessage, step: AnalysisStep): 'running' | 'done' {
+  if (step.kind !== 'tool') return 'done'
+  return m.toolCalls.find((c) => (c.callId || c.name) === step.key)?.state ?? 'done'
+}
+
+/** 行内摘要：思考步取思考正文，工具步优先取 SQL / 检索词这类最有信息量的入参 */
+function stepDetail(m: ChatMessage, step: AnalysisStep): string {
+  const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
+  if (step.kind === 'thought') return oneLine(step.text) || '…'
+  const args = (m.toolCalls.find((c) => (c.callId || c.name) === step.key)?.input ??
+    {}) as Record<string, unknown>
+  for (const k of ['sql', 'query', 'question', 'table', 'url', 'path', 'goal', 'keyword', 'name']) {
+    const v = args[k]
+    if (typeof v === 'string' && v.trim()) return oneLine(v)
+  }
+  const keys = Object.keys(args).filter((k) => args[k] !== undefined && args[k] !== '')
+  if (keys.length) {
+    return oneLine(keys.slice(0, 3).map((k) => `${k}=${String(args[k])}`).join(' '))
+  }
+  return toolStateOf(m, step) === 'running' ? '执行中…' : '已执行'
+}
+
+/** 该步产生的来源小卡：只有网页搜索会带，且完成后才展示 */
+function toolCitations(m: ChatMessage, step: AnalysisStep): ChatMessage['citations'] {
+  if (step.kind !== 'tool') return []
+  const call = m.toolCalls.find((c) => (c.callId || c.name) === step.key)
+  return call && call.state === 'done' && call.name === 'web_search' ? call.citations : []
 }
 
 /* 思考面板自身是 max-h 滚动容器：外层 scroller 滚不到它内部，
@@ -774,76 +835,97 @@ onBeforeUnmount(() => {
 
             <!-- 助手消息 -->
             <div v-else class="group w-full min-w-0">
-              <!-- 分析过程：思考增量 + 工具调用状态；出正文后自动收起，可手动展开回看 -->
-              <div v-if="m.reasoning || m.toolCalls.length" class="mb-2 overflow-hidden rounded-xl border border-stone-200/80 bg-stone-50/70">
+              <!-- 分析过程时间线：思考段 + 工具调用按到达顺序；出正文后自动收起，可点开回看 -->
+              <div v-if="m.steps.length" class="mb-1.5">
                 <button
                   type="button"
                   @click="toggleReasoning(i, m)"
-                  class="w-full flex items-center gap-1.5 px-3 py-1.5 text-[11.5px] text-stone-500 hover:text-stone-700 transition"
+                  class="mb-1 flex items-center gap-1.5 text-[13.5px] font-medium text-stone-800 hover:text-stone-950 transition"
                 >
-                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M12 3a6 6 0 0 0-3.5 10.9c.4.3.6.7.6 1.1h5.8c0-.4.2-.8.6-1.1A6 6 0 0 0 12 3ZM9 18h6M10 21h4" />
-                  </svg>
-                  {{
-                    m.streaming && !m.content
-                      ? '分析中…'
-                      : m.citations.length
-                        ? '已完成分析，共参考' + m.citations.length + '篇资料'
-                        : '已完成分析，相关操作已执行'
-                  }}
-                  <span v-if="m.reasoning" class="text-stone-400">· {{ m.reasoning.length }} 字</span>
                   <svg
-                    width="13"
-                    height="13"
+                    width="14"
+                    height="14"
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
                     stroke-width="2"
                     stroke-linecap="round"
-                    class="ml-auto transition-transform"
-                    :class="isReasoningOpen(i, m) ? 'rotate-180' : ''"
+                    stroke-linejoin="round"
+                    class="transition-transform"
+                    :class="isReasoningOpen(i, m) ? '' : 'rotate-180'"
                   >
                     <path d="m6 9 6 6 6-6" />
                   </svg>
+                  {{ analysisTitle(m) }}
                 </button>
                 <div
                   v-show="isReasoningOpen(i, m)"
                   :ref="(el) => setReasoningRef(i, el)"
                   @scroll="onReasoningScroll(i, $event)"
-                  class="max-h-64 overflow-y-auto scroll-thin px-3 pb-2.5 text-[12px] leading-[1.7] text-stone-500"
+                  class="relative max-h-72 overflow-y-auto scroll-thin"
                 >
-                  <p v-if="m.reasoning" class="whitespace-pre-wrap break-words">{{ m.reasoning }}</p>
-                  <div v-if="m.toolCalls.length" class="mt-1 space-y-1.5">
-                    <div v-for="tc in m.toolCalls" :key="tc.callId || tc.name">
-                      <div class="flex items-center gap-2 text-[11.5px] text-stone-500">
-                        <span
-                          v-if="tc.state === 'running'"
-                          class="h-3 w-3 shrink-0 animate-spin rounded-full border-[1.5px] border-stone-300 border-t-stone-600"
-                        ></span>
-                        <svg
-                          v-else
-                          width="13"
-                          height="13"
-                          viewBox="0 0 24 24"
-                          fill="none"
-                          stroke="currentColor"
-                          stroke-width="2"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                          class="shrink-0 text-emerald-600"
-                        >
-                          <path d="M20 6 9 17l-5-5" />
-                        </svg>
-                        <span class="min-w-0 truncate">
-                          {{ tc.state === 'running' ? '正在调用 ' + tc.name : tc.name + ' 调用完成' }}
-                        </span>
-                        <span v-if="tc.state === 'running'" class="dots"></span>
-                      </div>
-                      <div
-                        v-if="tc.state === 'done' && tc.name === 'web_search' && tc.citations.length"
-                        class="mt-1.5 flex flex-wrap gap-1.5 pl-5"
+                  <!-- 连接线贯穿各步图标中心；图标用页面底色遮住线，做出时间轴效果 -->
+                  <div class="absolute left-[8px] top-3 bottom-3 w-px bg-stone-200" aria-hidden="true"></div>
+                  <div
+                    v-for="(row, si) in stepRows(m)"
+                    :key="si"
+                    class="relative flex items-start gap-2.5 py-1"
+                    :style="row.depth ? { paddingLeft: `${row.depth * 18}px` } : undefined"
+                  >
+                    <!-- 子级竖线（与父级图标同一列，向上接父级）与接到本行图标的肘部 -->
+                    <span
+                      v-if="row.depth"
+                      class="absolute top-0 bottom-0 w-px bg-stone-200"
+                      :style="{ left: `${row.depth * 18 - 10}px` }"
+                      aria-hidden="true"
+                    ></span>
+                    <span
+                      v-if="row.depth"
+                      class="absolute h-px w-[10px] bg-stone-200"
+                      :style="{ left: `${row.depth * 18 - 10}px`, top: '13px' }"
+                      aria-hidden="true"
+                    ></span>
+                    <span class="relative z-10 mt-[1px] grid h-4 w-4 shrink-0 place-items-center bg-white">
+                      <span
+                        v-if="row.step.kind === 'tool' && toolStateOf(m, row.step) === 'running'"
+                        class="h-[13px] w-[13px] animate-spin rounded-full border-[1.5px] border-emerald-600/25 border-t-emerald-600"
+                      ></span>
+                      <svg
+                        v-else
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.8"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        class="shrink-0 text-emerald-600"
                       >
-                        <template v-for="c in tc.citations" :key="c.index">
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="m8.4 12.3 2.4 2.4 4.8-5" />
+                      </svg>
+                    </span>
+                    <div class="mt-[2px] min-w-0 flex-1">
+                      <div class="flex items-baseline gap-1.5 text-[13px] leading-[1.45]">
+                        <span class="shrink-0 font-medium text-stone-800">
+                          {{ row.step.kind === 'thought' ? '思考' : row.step.name }}
+                        </span>
+                        <span class="shrink-0 text-stone-300">·</span>
+                        <span class="min-w-0 truncate text-stone-500" :title="stepDetail(m, row.step)">
+                          {{ stepDetail(m, row.step) }}
+                        </span>
+                        <span
+                          v-if="row.step.kind === 'tool' && toolStateOf(m, row.step) === 'running'"
+                          class="dots shrink-0 text-stone-400"
+                        ></span>
+                      </div>
+                      <!-- 网页搜索的来源小卡：保留原功能，收在本步下方 -->
+                      <div
+                        v-if="toolCitations(m, row.step).length"
+                        class="mt-1.5 flex flex-wrap gap-1.5"
+                      >
+                        <template v-for="c in toolCitations(m, row.step)" :key="c.index">
                           <a
                             v-if="safeHttpUrl(c.url)"
                             :href="c.url"

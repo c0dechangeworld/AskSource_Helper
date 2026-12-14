@@ -137,6 +137,8 @@ class ChatToolCall(Base):
     tool_name: Mapped[str] = mapped_column(String(128), default="", index=True)
     # 模型侧 tool_call_id；上游不返回时为空串，配对退化到 tool_name
     call_id: Mapped[str] = mapped_column(String(128), default="", index=True)
+    # 外层工具调用的配对键（call_id，缺 id 时为工具名）：时间线据此缩进成子级，空串=顶层
+    parent_call_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     input_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     result_text: Mapped[str] = mapped_column(Text, default="")
     # 给前端展开区用的截断摘要，完整结果在 result_text

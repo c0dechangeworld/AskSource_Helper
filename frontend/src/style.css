@@ -93,7 +93,38 @@
 
 :root[data-theme='dark'] .border-\[\#EDE7D2\],
 :root[data-theme='dark'] .border-\[\#EAE5D3\],
+:root[data-theme='dark'] .border-\[\#F0EBDA\],
 :root[data-theme='dark'] .border-\[\#D8D2BC\] { border-color: #44403c; }
+
+/* 米色悬停底：深色下会把浅色文字糊掉，换成深一档的暖灰 */
+:root[data-theme='dark'] .hover\:bg-\[\#F7F3E9\]:hover,
+:root[data-theme='dark'] .hover\:bg-\[\#F5F1E3\]:hover { background-color: #2b2723; }
+
+/* 侧边栏底纹：浅色是米黄→浅绿的纵向渐变。
+   深色不能用 background-color 覆盖（渐变走的是 background-image），
+   这里把底纹收成 .rail 一处，两套主题各给一条渐变。 */
+.rail {
+  background-image: linear-gradient(to bottom, #f7edd3 0%, #ebe8c9 50%, #cbdcc3 100%);
+  border-right-color: #dad6be;
+}
+:root[data-theme='dark'] .rail {
+  background-image: linear-gradient(to bottom, #221e19 0%, #1b1815 50%, #141210 100%);
+  border-right-color: #322d27;
+}
+
+/* 侧栏选中/悬停用的是半透明白（bg-white/70），深色下白=近黑，高亮会看不见；
+   换成半透明白的"提亮"层，保持同样的层级差异 */
+:root[data-theme='dark'] .rail .bg-white\/70,
+:root[data-theme='dark'] .rail .bg-white\/60 {
+  background-color: rgba(255, 255, 255, 0.07);
+}
+:root[data-theme='dark'] .rail .hover\:bg-white\/50:hover,
+:root[data-theme='dark'] .rail .hover\:bg-white\/60:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+}
+:root[data-theme='dark'] .rail .hover\:bg-black\/5:hover {
+  background-color: rgba(255, 255, 255, 0.05);
+}
 
 html,
 body,

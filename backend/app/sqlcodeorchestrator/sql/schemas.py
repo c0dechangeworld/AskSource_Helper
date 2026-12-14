@@ -30,6 +30,17 @@ class ColumnProfile(BaseModel):
     sample_values: list[str] = Field(
         default_factory=list, description="脱敏后的代表性取值（去重后最多 5 个）"
     )
+    # 字段业务/技术分类，由 kind_judge 判定后落库缓存；空串 = 尚未判定。
+    # 不要在这里给默认值：空串必须能表示「判官没跑过 / 判官失败且无缓存」，
+    # 让 column_kind() 返回 unknown，而不是悄悄退回启发式。
+    kind: str = Field(
+        default="",
+        description="LLM 判定的字段类别：business / technical；空串表示未判定",
+    )
+    kind_signature: str = Field(
+        default="",
+        description="判定时的输入签名（含提示词版本）；与当前签名不同才重新判定",
+    )
 
 
 class RelationProfile(BaseModel):

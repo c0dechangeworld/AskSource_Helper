@@ -33,13 +33,15 @@ export interface ChatReasoningEvent {
   type: 'reasoning'
   text: string
 }
-/** 工具开始执行：取自 on_chat_model_end 装配好的 tool_calls，带 call_id + 完整入参 */
+/** 工具开始执行：call_id/入参取自装配好的 tool_calls，父链取自 on_tool_start */
 export interface ChatToolStartEvent {
   type: 'tool_start'
   tool: string
   /** 模型侧 tool_call_id：前端据此把 tool_end 配到同一枚徽标（并行同名不合并） */
   call_id: string
   input: Record<string, unknown>
+  /** 外层工具调用的配对键（call_id，缺 id 时为工具名）；空串=主代理直接调用 */
+  parent_call_id?: string
 }
 /** 工具执行完成：preview 是结果摘要（后端截断），call_id 回指本次调用 */
 export interface ChatToolEndEvent {

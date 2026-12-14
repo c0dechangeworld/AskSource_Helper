@@ -130,3 +130,17 @@ async def rebuild_vector_index(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="向量库同步失败：%s: %s" % (exc.__class__.__name__, exc),
         ) from exc
+
+
+@router.get("/judge-alerts", summary="字段类别判官的失败告警（管理员）")
+async def list_judge_alerts(
+    limit: int = 50,
+    db: AsyncSession = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_admin),
+) -> list[dict]:
+    """判官不做静默降级：主备模型都失败或回复格式不合规时在这里留痕。
+
+    error_type=format 说明提示词或解析代码有问题，需要管理员改代码；
+    error_type=unavailable 说明模型不可用，需要修配置或等服务恢复。
+    """
+    return await texttosql_service.list_judge_alerts(db, limit=limit)

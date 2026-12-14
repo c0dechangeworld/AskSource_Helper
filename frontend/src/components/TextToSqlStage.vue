@@ -10,8 +10,10 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   getTableMarkdown,
+  listJudgeAlerts,
   listTables,
   refreshProfile,
+  type JudgeAlertRecord,
   type TableBrief,
 } from '../api/texttosql'
 import ChatMarkdown from './ChatMarkdown.vue'
@@ -36,7 +38,22 @@ const refreshNotice = ref('')
 /** 提示是成功还是失败：决定提示文字的深浅色 */
 const noticeOk = ref(true)
 
+/** 判官失败告警：字段类别没判成时必须让管理员看见，不能静默降级 */
+const judgeAlerts = ref<JudgeAlertRecord[]>([])
+const judgeAlertsError = ref('')
+
 const selectedBrief = computed(() => tables.value.find((t) => t.table === selected.value) || null)
+
+/** 拉取判官告警（仅管理员）；失败不阻塞主流程 */
+async function loadJudgeAlerts(): Promise<void> {
+  if (!isAdmin.value) return
+  judgeAlertsError.value = ''
+  try {
+    judgeAlerts.value = await listJudgeAlerts(20)
+  } catch (e) {
+    judgeAlertsError.value = e instanceof Error ? e.message : '加载判官告警失败'
+  }
+}
 
 async function loadTables(): Promise<void> {
   listLoading.value = true
@@ -72,7 +89,7 @@ async function selectTable(table: string): Promise<void> {
   }
 }
 
-/** 整库重建：扫库 → 按结构指纹判断变动 → 落库 → 只把变动表增量同步进 Milvus */
+/** 整库重建：扫库 → 判字段类别 → 按结构指纹判断变动 → 落库 → 增量同步两级 Milvus */
 async function doRefresh(): Promise<void> {
   if (refreshing.value) return
   refreshing.value = true
@@ -80,11 +97,24 @@ async function doRefresh(): Promise<void> {
   try {
     const result = await refreshProfile()
     const summary = `共 ${result.table_count} 张表：新增 ${result.created} / 变动 ${result.updated} / 未变 ${result.unchanged}`
+    const alerts = result.judge_alerts ?? []
+    const judgeNote = result.judge
+      ? `；字段判定：判定 ${result.judge.tables_judged ?? 0} 张 / 缓存命中 ${result.judge.tables_cached ?? 0} 张 / 未判成 ${result.judge.tables_failed ?? 0} 张，unknown 字段 ${result.judge.columns_unknown ?? 0} 个`
+      : ''
 
-    if (result.vector_error) {
+    if (alerts.length) {
+      // 判官失败优先报：字段保持 unknown，管理员必须去修配置或提示词
+      noticeOk.value = false
+      const first = alerts[0]
+      const formatCount = alerts.filter((a) => a.error_type === 'format').length
+      refreshNotice.value =
+        `${summary}${judgeNote}；字段判定有 ${alerts.length} 条告警` +
+        `（格式错误 ${formatCount} 条${formatCount ? '，需检查提示词或解析代码' : ''}），` +
+        `首条：${first.table} / ${first.role} / ${first.error_type}：${first.message}`
+    } else if (result.vector_error) {
       // 画像已更新，但向量库这一步失败：必须让人看见，否则检索会缺表
       noticeOk.value = false
-      refreshNotice.value = `${summary}；但向量同步失败：${result.vector_error}`
+      refreshNotice.value = `${summary}${judgeNote}；但向量同步失败：${result.vector_error}`
     } else if (
       result.vector.documents ||
       result.vector.column?.documents ||
@@ -92,15 +122,16 @@ async function doRefresh(): Promise<void> {
     ) {
       // removed_tables 不能省：只删表不写文档时 documents 为 0，不加会误报「结构无变化」
       noticeOk.value = true
-      refreshNotice.value = `${summary}；已同步 ${result.vector.tables} 张表 / ${result.vector.documents} 条表文档 + ${result.vector.column?.documents ?? 0} 条字段文档到 ${result.vector.collection}`
+      refreshNotice.value = `${summary}${judgeNote}；已同步 ${result.vector.tables} 张表 / ${result.vector.documents} 条表文档 + ${result.vector.column?.documents ?? 0} 条字段文档到 ${result.vector.collection}`
     } else {
       noticeOk.value = true
-      refreshNotice.value = `${summary}；结构无变化，向量库无需更新`
+      refreshNotice.value = `${summary}${judgeNote}；结构无变化，向量库无需更新`
     }
 
     selected.value = ''
     markdown.value = ''
     await loadTables()
+    await loadJudgeAlerts()
   } catch (e) {
     noticeOk.value = false
     refreshNotice.value = e instanceof Error ? `重建失败：${e.message}` : '重建失败'
@@ -111,6 +142,7 @@ async function doRefresh(): Promise<void> {
 
 onMounted(() => {
   void loadTables()
+  void loadJudgeAlerts()
 })
 </script>
 
@@ -155,6 +187,29 @@ onMounted(() => {
       >
         {{ refreshNotice }}
       </p>
+      <!-- 判官告警：字段类别没判成时必须留痕，管理员据此改配置 / 提示词 / 解析代码 -->
+      <div
+        v-if="isAdmin && (judgeAlerts.length || judgeAlertsError)"
+        class="mx-auto mt-2 max-w-[1120px] rounded-lg border border-red-200 bg-red-50/60 px-3 py-2"
+      >
+        <p class="text-[11.5px] font-medium text-red-600">
+          字段类别判官告警（{{ judgeAlerts.length }} 条）
+        </p>
+        <p v-if="judgeAlertsError" class="mt-1 text-[11px] text-red-500">{{ judgeAlertsError }}</p>
+        <ul v-else class="mt-1 max-h-[132px] space-y-1 overflow-y-auto scroll-thin">
+          <li v-for="alert in judgeAlerts" :key="alert.id" class="text-[11px] leading-relaxed text-[#7a3b3b]">
+            <span class="font-medium">{{ alert.table }}</span>
+            · {{ alert.role }} / {{ alert.model || '未配置' }} ·
+            <span :class="alert.error_type === 'format' ? 'font-semibold text-red-600' : ''">
+              {{ alert.error_type === 'format' ? '格式错误（需改提示词或解析代码）' : '模型不可用' }}
+            </span>
+            · {{ alert.message }}
+            <span v-if="alert.raw_response" class="block truncate text-[10.5px] text-[#9a6b6b]">
+              原始回复：{{ alert.raw_response }}
+            </span>
+          </li>
+        </ul>
+      </div>
     </header>
 
     <div class="flex min-h-0 flex-1">

@@ -31,7 +31,8 @@ class CurrentDatetimeArgs(BaseModel):
 class CurrentDatetimeTool(BaseTool):
     name: str = "current_datetime"
     description: str = (
-        "获取当前的日期、时间和星期。需要判断“今天/现在”、做时间计算或确认时区时调用；"
+        "获取当前的日期、时间和星期。凡是问题里出现“今年/今天/现在/本月/最近/截止”等"
+        "相对时间，必须先调用本工具拿到当前日期再判断年份与区间，不要凭记忆假设当前年份；"
         "不传参数时按北京时间（Asia/Shanghai）返回，同时给出 UTC 和 Unix 时间戳。"
     )
     args_schema: ClassVar[Any] = CurrentDatetimeArgs

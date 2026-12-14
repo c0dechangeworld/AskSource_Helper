@@ -26,8 +26,13 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engin
 from app.database import AsyncSessionLocal
 
 from . import profiler
-from .config import get_embedding_config, get_target_database, get_target_url
-from .models import TextToSqlTableDoc
+from .config import (
+    get_embedding_config,
+    get_judge_config,
+    get_target_database,
+    get_target_url,
+)
+from .models import TextToSqlJudgeAlert, TextToSqlTableDoc
 from .render import column_kind, render_column_doc, render_table, render_table_summary
 from .schemas import ColumnProfile, DatabaseProfile, RelationProfile, SampleRow, TableProfile
 
@@ -228,12 +233,141 @@ async def _scan_database() -> tuple[list[TableProfile], dict[str, str]]:
     return profiles, fingerprints
 
 
-async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
-    """扫目标库 → 按结构指纹与内容哈希增量落库 → 表级、字段级各自增量同步 Milvus。
+async def _load_kind_cache(db: AsyncSession, database: str) -> dict[str, dict[str, tuple[str, str]]]:
+    """读出库里已判定的字段类别：{表名: {字段名: (kind, signature)}}。
 
-    一次调用完成「重建描述 + 同步两级向量库」：
-    1) schema_fingerprint 与内容哈希都没变：表结构没变，跳过画像重写；
-    2) 任一变了：重写 profile_json / markdown，并记入 changed（含增删列明细）；
+    判定结果必须跨刷新复用：模型输出有抖动，每次重判都会改 kind →
+    内容哈希变化 → 两级向量反复全量重灌。
+    """
+    rows = (
+        await db.scalars(
+            select(TextToSqlTableDoc).where(TextToSqlTableDoc.database_name == database)
+        )
+    ).all()
+    cache: dict[str, dict[str, tuple[str, str]]] = {}
+    for row in rows:
+        columns = (row.profile_json or {}).get("columns") or []
+        bucket = cache.setdefault(row.table_name, {})
+        for column in columns:
+            name = column.get("name")
+            kind = column.get("kind") or ""
+            signature = column.get("kind_signature") or ""
+            if isinstance(name, str) and name and kind and signature:
+                bucket[name] = (kind, signature)
+    return cache
+
+
+def _apply_kind_cache(
+    profiles: list[TableProfile], cache: dict[str, dict[str, tuple[str, str]]]
+) -> None:
+    """把库里的判定结果贴回刚扫出来的画像（按表名 + 字段名）。"""
+    for profile in profiles:
+        bucket = cache.get(profile.table) or {}
+        for column in profile.columns:
+            cached = bucket.get(column.name)
+            if cached:
+                column.kind, column.kind_signature = cached
+
+
+def _alert_fields(alert: dict[str, Any]) -> dict[str, Any]:
+    """通用组件的告警 → 落库/前端用的告警结构（name 改叫 model）。"""
+    return {
+        "role": alert.get("role", ""),
+        "model": alert.get("name", ""),
+        "error_type": alert.get("error_type", ""),
+        "message": alert.get("message", ""),
+        "raw": alert.get("raw", ""),
+    }
+
+
+async def _judge_kinds(
+    profiles: list[TableProfile],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """对签名失效的字段重新判定；返回 (统计, 告警列表)。
+
+    不做静默降级：主模型不可用换备用模型，主备都失败或格式错误就产生告警，
+    字段保持 unknown，由管理员修配置 / 提示词 / 解析代码后重跑。
+
+    不做重试（SDK 已有 2 次退避重试），但做熔断：同一模型连续失败达到阈值，
+    剩余表不再尝试它——网关黑洞时最坏耗时是 阈值 × 超时，而不是 表数 × 2 × 超时。
+    """
+    from app.failover import CircuitBreaker
+
+    from . import kind_judge
+
+    cfg = get_judge_config()
+    breaker = CircuitBreaker(threshold=int(cfg.get("breaker_threshold") or 2))
+    stats = {
+        "configured": bool(cfg.get("judge_configured")),
+        "backup_configured": bool(cfg.get("backup_configured")),
+        "breaker_threshold": breaker.threshold,
+        "tables_judged": 0,
+        "tables_cached": 0,
+        "tables_failed": 0,
+        "tables_skipped_by_breaker": 0,
+        "columns_judged": 0,
+        "columns_unknown": 0,
+    }
+    alerts: list[dict[str, Any]] = []
+
+    for profile in profiles:
+        pending = [column for column in profile.columns if kind_judge.needs_judge(column)]
+        if not pending:
+            stats["tables_cached"] += 1
+            continue
+
+        result = await kind_judge.judge_table(
+            profile, pending, config=cfg, breaker=breaker
+        )
+        for attempt in result.alerts:
+            # 通用组件回的是 name，落库字段叫 model，这里统一成告警结构
+            alerts.append({"table": profile.table, **_alert_fields(attempt)})
+
+        if result.ok:
+            stats["tables_judged"] += 1
+            stats["columns_judged"] += kind_judge.apply_result(pending, result)
+        else:
+            stats["tables_failed"] += 1
+            if result.skipped:
+                stats["tables_skipped_by_breaker"] += 1
+
+    # 熔断告警按角色各一条，不按表刷屏
+    for alert in breaker.tripped_alerts(
+        {
+            "primary": cfg.get("primary", {}).get("model", ""),
+            "backup": cfg.get("backup", {}).get("model", ""),
+        }
+    ):
+        alerts.append({"table": "*", **_alert_fields(alert)})
+
+    stats["columns_unknown"] = sum(
+        1
+        for profile in profiles
+        for column in profile.columns
+        if (column.kind or "").strip().lower() not in kind_judge.ALLOWED_KINDS
+    )
+    return stats, alerts
+
+
+def _kinds_changed(old_columns: list[dict[str, Any]], profile: TableProfile) -> bool:
+    """字段类别或判定签名是否与库里不同（决定要不要重写 profile_json）。"""
+    old = {
+        column.get("name"): (column.get("kind") or "", column.get("kind_signature") or "")
+        for column in old_columns
+        if isinstance(column.get("name"), str)
+    }
+    for column in profile.columns:
+        if old.get(column.name, ("", "")) != (column.kind or "", column.kind_signature or ""):
+            return True
+    return False
+
+
+async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
+    """扫目标库 → 判定字段类别 → 按结构指纹与内容哈希增量落库 → 两级各自同步 Milvus。
+
+    一次调用完成「重建描述 + 字段判定 + 同步两级向量库」：
+    1) 字段类别按签名缓存，只对签名失效的字段调判官；
+    2) schema_fingerprint / 摘要文本 / 字段类别任一变化：重写 profile_json 与 markdown；
     3) 表级、字段级各自比对 vector_fingerprint / column_vector_fingerprint，
        各自同步、各自推进指纹，互不阻塞。
 
@@ -246,6 +380,16 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
     generated_at = _now()
     tables, fingerprints = await _scan_database()
     profiles = {profile.table: profile for profile in tables}
+
+    # 判定必须发生在算内容哈希之前：kind 会进表摘要与字段文档，
+    # 判完再算哈希，指纹才与最终写入的文本一致
+    if db is not None:
+        _apply_kind_cache(tables, await _load_kind_cache(db, database))
+    else:
+        async with AsyncSessionLocal() as session:
+            _apply_kind_cache(tables, await _load_kind_cache(session, database))
+    judge_stats, judge_alerts = await _judge_kinds(tables)
+    await _save_judge_alerts(db, database, judge_alerts)
 
     # 内容哈希 = 渲染文本 + 注释 + embedding 签名；模型或维度变了也要重灌向量
     embed_cfg = get_embedding_config()
@@ -302,7 +446,12 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
                 render_table_summary(_row_to_profile(current))
                 != render_table_summary(profile)
             )
-            if schema_changed or content_changed:
+            # 字段类别是独立判据：判官重判后 kind / 签名会变，但表摘要可能恰好不变
+            #（technical 字段本来就不进摘要），不单独判就会丢掉新判定结果
+            kinds_changed = _kinds_changed(
+                (current.profile_json or {}).get("columns") or [], profile
+            )
+            if schema_changed or content_changed or kinds_changed:
                 old_columns = (current.profile_json or {}).get("columns") or []
                 diff = (
                     diff_columns(old_columns, [_column_dict(c) for c in profile.columns])
@@ -404,6 +553,10 @@ async def rebuild_profile(db: AsyncSession | None = None) -> dict[str, Any]:
         **result,
         "vector": vector_result,
         "vector_error": vector_error,
+        "judge": judge_stats,
+        # 告警必须出现在返回体里：前端与管理员靠它知道「判官没跑成」，
+        # 而不是从「字段都还是 unknown」这种间接现象去猜
+        "judge_alerts": judge_alerts,
     }
 
 
@@ -641,6 +794,67 @@ async def resync_vector_index(db: AsyncSession) -> dict[str, Any]:
         "vector": vector,
         "vector_error": vector_error,
     }
+
+
+# ---------------------------------------------------------------- 判官告警
+
+
+async def _save_judge_alerts(
+    db: AsyncSession | None, database: str, alerts: list[dict[str, Any]]
+) -> None:
+    """把判官失败告警落库；写失败只记日志，不影响重建本身。"""
+    if not alerts:
+        return
+
+    async def _apply(session: AsyncSession) -> None:
+        for alert in alerts:
+            session.add(
+                TextToSqlJudgeAlert(
+                    database_name=database,
+                    table_name=str(alert.get("table") or ""),
+                    role=str(alert.get("role") or ""),
+                    model=str(alert.get("model") or ""),
+                    error_type=str(alert.get("error_type") or ""),
+                    message=str(alert.get("message") or "")[:512],
+                    raw_response=str(alert.get("raw") or "")[:2000],
+                )
+            )
+        await session.commit()
+
+    try:
+        if db is not None:
+            await _apply(db)
+        else:
+            async with AsyncSessionLocal() as session:
+                await _apply(session)
+    except Exception as exc:
+        logger.warning("判官告警落库失败（告警本身仍在返回体里）：%s", exc)
+
+
+async def list_judge_alerts(db: AsyncSession, limit: int = 50) -> list[dict[str, Any]]:
+    """最近的判官告警，按时间倒序；管理员据此修配置 / 提示词 / 解析代码。"""
+    database = get_target_database()
+    rows = (
+        await db.scalars(
+            select(TextToSqlJudgeAlert)
+            .where(TextToSqlJudgeAlert.database_name == database)
+            .order_by(TextToSqlJudgeAlert.id.desc())
+            .limit(max(1, min(int(limit), 200)))
+        )
+    ).all()
+    return [
+        {
+            "id": row.id,
+            "table": row.table_name,
+            "role": row.role,
+            "model": row.model,
+            "error_type": row.error_type,
+            "message": row.message,
+            "raw_response": row.raw_response,
+            "created_at": _now_text(row.created_at) if row.created_at else "",
+        }
+        for row in rows
+    ]
 
 
 

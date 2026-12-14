@@ -14,19 +14,21 @@ frontend/src/api/chat.ts（及 stores/chat.ts 的消费分支）。
 | `segment_start` | segment_id                | 分段边界；前端忽略，后端据此分段落库 | on_chat_model_start |
 | `token`     | text                          | 拼进回答正文（也进后端落库 buffer） | on_chat_model_stream 的 content 增量 |
 | `reasoning` | text                          | 折叠「思考过程」块，不进正文不落库  | chunk.additional_kwargs.reasoning_content |
-| `tool_start`| tool, call_id, input          | 按 call_id 建工具徽标置「执行中」   | on_chat_model_end 装配好的 AIMessage.tool_calls |
+| `tool_start`| tool, call_id, input, parent_call_id | 按 call_id 建工具徽标置「执行中」；parent_call_id 非空则缩进为子级 | on_tool_start 的父链 + on_chat_model_end 的 tool_calls |
 | `tool_end`  | tool, call_id, preview, result, duration_ms | 徽标按 call_id 翻「完成」，preview 供展开查看，result 是完整调用结果（落库用），duration_ms 为工具耗时 | on_tool_end |
 | `citations` | tool, call_id, items          | 来源卡片按 index 去重累加           | on_tool_end 的 ToolMessage.artifact |
 | `usage`     | segment_id, input_tokens, output_tokens, total_tokens, input_token_details, output_token_details | 本段模型调用的 token 用量，后端汇总落 chat_turn | on_chat_model_end 的 AIMessage.usage_metadata |
 
 （meta / done / error 由 app.chat.service 编排，不经本模块。）
 
-tool_start 为什么取自 on_chat_model_end 而非模型流/on_tool_start：
-- call_id 与完整入参只在装配好的 AIMessage.tool_calls 里同时齐备（实测）；模型流里的
-  tool_call_chunks 把 args 切成 JSON 碎片、上游 index 还可能为 None，自行拼接不可靠；
-- on_tool_start 的 data 只有 input、没有 tool_call_id，并行同名调用时 input 还可能是空 {}；
-- 真正的 tool_call_id 要等到 on_tool_end 的 output.tool_call_id，故 tool_end/citations 也带
-  call_id，前端据它把「开始/结束」配到同一枚徽标（并行同名不再被按名字合并）。
+tool_start 为什么等 on_tool_start 才发：
+- call_id 与完整入参只在 on_chat_model_end 装配好的 AIMessage.tool_calls 里同时齐备
+  （模型流里的 tool_call_chunks 把 args 切成 JSON 碎片、上游 index 还可能为 None），
+  所以那一刻先登记（staged），start 时按工具名先进先出领回；
+- 层级只有 on_tool_start 能算：此刻 parent_ids 才带全父链，能认出外层 data_orchestrator
+  那枚工具 run（on_chat_model_end 时子图显式传 config 会断开父链）；
+- tool_end/citations 的 call_id 回指同一次调用，前端据它把「开始/结束」配到同一枚徽标
+  （并行同名不再被按名字合并）。
 
 为什么用 astream_events 而非 astream(stream_mode="messages")：
 - messages 模式只给 (消息块, metadata) 二元组，工具「开始执行 / 结束 / 入参」全看不到，
@@ -40,6 +42,12 @@ tool_start 为什么取自 on_chat_model_end 而非模型流/on_tool_start：
 from __future__ import annotations
 
 from typing import Any
+
+# 子图/子代理（如 sqlcodeorchestrator）整棵树打这个 tag：它们的模型输出不是正文，
+# ModelAgent.stream 按 tag 丢掉对应的 on_chat_model_stream。不能只靠 parent_ids 判断
+# —— 子图用 graph.ainvoke(config={...}) 显式起跑时父 run 链会断，事件只挂在自己的
+# 图和节点上，parent_ids 里没有外层工具 run，中间产物就会漏进回答。
+INTERNAL_RUN_TAG = "internal-subgraph"
 
 
 def ev_segment_start(segment_id: int) -> dict[str, Any]:
@@ -57,14 +65,27 @@ def ev_reasoning(text: str) -> dict[str, Any]:
     return {"type": "reasoning", "text": text}
 
 
-def ev_tool_start(tool: str, call_id: str = "", tool_input: Any = None) -> dict[str, Any]:
+def ev_tool_start(
+    tool: str,
+    call_id: str = "",
+    tool_input: Any = None,
+    parent_call_id: str = "",
+) -> dict[str, Any]:
     """构造 tool_start 事件：工具开始执行。
 
     call_id 是模型侧的 tool_call_id（前端据此把 tool_end 配到同一枚徽标）；
     tool_input 是装配好的完整入参 dict。个别上游不返回 id 时 call_id 为空串，
     前端退化到按工具名匹配。
+    parent_call_id 是外层工具调用的配对键（子图里的 texttosql_* 属于 data_orchestrator），
+    空串表示主代理直接调用；前端据此把时间线缩进一层。
     """
-    return {"type": "tool_start", "tool": tool, "call_id": call_id, "input": tool_input or {}}
+    return {
+        "type": "tool_start",
+        "tool": tool,
+        "call_id": call_id,
+        "input": tool_input or {},
+        "parent_call_id": parent_call_id,
+    }
 
 
 def ev_tool_end(

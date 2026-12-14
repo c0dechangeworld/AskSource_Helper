@@ -12,6 +12,7 @@ from typing import cast
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -20,7 +21,8 @@ from langchain_core.messages import (
     ToolMessage,
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-from langchain_core.tools import BaseTool
+from langchain_core.runnables import RunnableLambda
+from langchain_core.tools import BaseTool, tool
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat import ChatConfigError, ChatManager, ModelAgent
@@ -34,6 +36,7 @@ from app.chat.chat_manager import (
     filter_tools_by_call_limit,
     filter_tools_by_names,
 )
+from app.graph.stream_protocol import INTERNAL_RUN_TAG
 from app.settings.llm import ReasoningChatOpenAI, _reasoning_delta, build_model
 
 
@@ -366,7 +369,7 @@ def test_stream_drops_stored_system_messages(monkeypatch):
     assert isinstance(systems[0].content, str)
     assert systems[0].content.startswith(DEFAULT_SYSTEM_PROMPT)
     assert sent[0] is systems[0], "system 必须在上下文头部"
-    # 业务消息不能被误删
+    # 业务消息不能被误删，也不能被塞入按天变化的字样
     assert [m.content for m in sent if not isinstance(m, SystemMessage)] == ["hi"]
 
 
@@ -430,7 +433,11 @@ class _StubGraph:
 
 
 def test_prompt_from_caller_is_used_verbatim(monkeypatch):
-    """调用方传入的完整提示词（含 <time>）被原样注入，运行时不再二次拼装/改写日期"""
+    """调用方传入的完整提示词原样注入，运行时不再二次拼装/改写日期。
+
+    日期若按天拼进系统提示或用户消息，第二天接着昨天的会话聊时，从那一行往后
+    整个历史都落在不同 token 位置上，前缀缓存整段失效；所以提示词必须逐字节稳定。
+    """
 
     monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
     agent = ModelAgent("deepseek", "deepseek-chat", api_key="sk-1", tools=[])
@@ -455,6 +462,37 @@ def test_prompt_from_caller_is_used_verbatim(monkeypatch):
 
     asyncio.run(ask())
     assert graph.prompts == [prompt_with_date]
+
+
+def test_request_prefix_is_stable_when_date_changes(monkeypatch):
+    """跨天继续同一会话：发出去的 messages 与前一天逐字节一致（前提：同日问题不变）
+
+    前缀缓存比对最长公共前缀，只在真正新增的本轮消息处才允许不同。
+    """
+
+    monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
+    agent = ModelAgent("deepseek", "deepseek-chat", api_key="sk-1", tools=[])
+    graph = _StubGraph()
+    agent.agent = graph
+    history = [
+        HumanMessage(content="昨天问的"),
+        AIMessage(content="昨天的回答"),
+        HumanMessage(content="今年采购入库的金额是多少？"),
+    ]
+
+    async def ask() -> None:
+        for day in ("2026-12-13", "2026-12-14"):
+            # date_line 换成哪天都不许出现在请求里
+            fake = f"<time>今天是 {day} 周一（北京时间）。</time>"
+            monkeypatch.setattr(chat_manager_module, "date_line", lambda *_a, _f=fake, **_k: _f)
+            async for _ in agent.stream(list(history)):
+                pass
+
+    asyncio.run(ask())
+    first, second = graph.states[0]["messages"], graph.states[1]["messages"]
+    assert [m.content for m in first] == [m.content for m in second]
+    assert [m.content for m in second[1:]] == [m.content for m in history]
+    assert "<time>" not in second[0].content
 
 
 def test_tool_whitelist_none_is_all_empty_is_none():
@@ -506,6 +544,16 @@ def _tool_end(name: str, content: str, artifact: dict | None = None, call_id: st
     return {"event": "on_tool_end", "name": name, "data": {"output": msg}}
 
 
+def _tool_start(name: str, run_id: str, parent_ids: list[str] | None = None) -> dict:
+    """on_tool_start：父链此刻才完整（子图里的子调用靠它认父）"""
+    return {
+        "event": "on_tool_start",
+        "name": name,
+        "run_id": run_id,
+        "parent_ids": parent_ids or [],
+    }
+
+
 def _model_end_tool_calls(calls: list[dict]) -> dict:
     """on_chat_model_end 的新协议源：output 是装配好 tool_calls 的 AIMessage"""
     msg = AIMessage(
@@ -548,6 +596,8 @@ def test_tool_message_becomes_citations_instead_of_answer_text(monkeypatch):
                 {"name": "web_search", "args": {"query": "q"}, "id": "call_w"},
                 {"name": "noop", "args": {}, "id": "call_n"},
             ]),
+            _tool_start("web_search", "run_w"),
+            _tool_start("noop", "run_n"),
             _tool_end("web_search", "检索「q」得到 1 条结果：[1] A", {"citations": items, "tools": "web_search"}, call_id="call_w"),
             _tool_end("noop", "工具啥也没返回", call_id="call_n"),
             {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="据 [1] ")}},
@@ -563,10 +613,15 @@ def test_tool_message_becomes_citations_instead_of_answer_text(monkeypatch):
         "tool_start", "tool_start", "citations", "tool_end", "tool_end", "token", "token",
     ]
     # tool_start 携 call_id 与装配好的完整入参（model_end 一次报两个，都在最前）
+    # parent_call_id 为空串=主代理直接调用（没有外层工具）
     assert events[0] == {
-        "type": "tool_start", "tool": "web_search", "call_id": "call_w", "input": {"query": "q"},
+        "type": "tool_start", "tool": "web_search", "call_id": "call_w",
+        "input": {"query": "q"}, "parent_call_id": "",
     }
-    assert events[1] == {"type": "tool_start", "tool": "noop", "call_id": "call_n", "input": {}}
+    assert events[1] == {
+        "type": "tool_start", "tool": "noop", "call_id": "call_n",
+        "input": {}, "parent_call_id": "",
+    }
     assert events[2] == {"type": "citations", "tool": "web_search", "call_id": "call_w", "items": items}
     # tool_end 带同一个 call_id，前端据此把徽标从 running 翻成 done；duration_ms 是工具耗时
     assert events[3] == {
@@ -579,6 +634,139 @@ def test_tool_message_becomes_citations_instead_of_answer_text(monkeypatch):
     assert body == "据 [1] 答案是 A。", "工具原文混进正文就会落库"
 
 
+def _tool_end_raw(name: str, content: str) -> dict:
+    """子图里手工 ainvoke 的工具：output 是裸结果，没有 ToolMessage 的 tool_call_id"""
+    return {"event": "on_tool_end", "name": name, "data": {"output": content}}
+
+
+def test_nested_tool_start_carries_parent_call_id(monkeypatch):
+    """子图里的 texttosql_* 属于外层 data_orchestrator：tool_start 要带外层配对键
+
+    父链只有 on_tool_start 才带得全（子图显式传 config 会让 on_chat_model_end 那侧断开），
+    parent_call_id 供前端把子调用缩进一层；顶层调用保持空串。
+    """
+    monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
+    agent = ModelAgent("deepseek", "deepseek-chat", api_key="sk-1", tools=[])
+    agent.agent = _ReplayGraph(
+        [
+            _model_end_tool_calls([
+                {"name": "data_orchestrator", "args": {"question": "q"}, "id": "call_d"},
+            ]),
+            _tool_start("data_orchestrator", "run_d"),
+            _model_end_tool_calls([
+                {"name": "texttosql_query", "args": {"sql": "select 1"}, "id": "call_q"},
+            ]),
+            _tool_start("texttosql_query", "run_q", parent_ids=["run_graph", "run_d", "run_sql"]),
+            _tool_end("texttosql_query", "1", call_id="call_q"),
+        ]
+    )
+
+    async def ask():
+        return [e async for e in agent.stream([HumanMessage(content="hi")])]
+
+    events = asyncio.run(ask())
+    starts = [e for e in events if e["type"] == "tool_start"]
+    assert starts[0]["tool"] == "data_orchestrator"
+    assert starts[0]["parent_call_id"] == "", "顶层调用不该缩进"
+    assert starts[1]["tool"] == "texttosql_query"
+    assert starts[1]["parent_call_id"] == "call_d", "子调用要挂在 data_orchestrator 下"
+
+
+def test_tool_end_without_tool_message_still_carries_call_id(monkeypatch):
+    """没有 ToolMessage 的 tool_end 也要带上 call_id 与耗时。
+
+    sql 步那种 tool.ainvoke(args) 直调不会被 ToolNode 包成 ToolMessage，output 是裸字符串。
+    如果 event 里 call_id 为空，前端就把「完成」配成一枚新徽标，原先那枚「执行中」一直转圈。
+    """
+    monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
+    ticks = iter([1.0, 1.2])  # 一次 start、一次 end（耗时 200 ms）
+    monkeypatch.setattr(
+        chat_manager_module, "time", SimpleNamespace(perf_counter=lambda: next(ticks))
+    )
+    agent = ModelAgent("deepseek", "deepseek-chat", api_key="sk-1", tools=[])
+    agent.agent = _ReplayGraph(
+        [
+            _model_end_tool_calls([{"name": "texttosql_list_tables", "args": {}, "id": "call_t"}]),
+            _tool_start("texttosql_list_tables", "run_t"),
+            _tool_end_raw("texttosql_list_tables", "共 12 张表"),
+        ]
+    )
+
+    async def ask():
+        return [e async for e in agent.stream([HumanMessage(content="hi")])]
+
+    events = asyncio.run(ask())
+    starts = [e for e in events if e["type"] == "tool_start"]
+    ends = [e for e in events if e["type"] == "tool_end"]
+    assert starts[0]["call_id"] == "call_t"
+    assert ends[0]["call_id"] == "call_t", "call_id 丢了前端就配不上那枚「执行中」徽标"
+    assert ends[0]["duration_ms"] == 200
+    assert ends[0]["preview"] == "共 12 张表"
+
+
+def test_tool_internal_model_stream_never_becomes_answer_text(monkeypatch):
+    """工具内部自己调的模型输出不是正文：计划 JSON、步骤结论不能进最终回复。
+
+    走真的 astream_events：工具里 ainvoke 一个流式模型，这些 chunk 的 parent_ids 指向
+    工具 run_id，chat_manager 据此整帧丢掉；工具跑完后主代理自己的输出照常下发。
+    """
+    monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
+    inner_model = FakeListChatModel(responses=["内部计划JSON"])
+    final_model = FakeListChatModel(responses=["最终回答"])
+
+    @tool
+    async def inner_analysis(query: str) -> str:
+        """内部工具：自己调模型拿中间结论"""
+        ai = await inner_model.ainvoke([HumanMessage(content=query)])
+        return str(ai.content)
+
+    async def run(_state, **_kwargs):
+        await inner_analysis.ainvoke({"query": "分析"})
+        return await final_model.ainvoke([HumanMessage(content="总结")])
+
+    agent = ModelAgent("deepseek", "deepseek-chat", api_key="sk-1", tools=[])
+    agent.agent = RunnableLambda(run)
+
+    async def ask():
+        return [e async for e in agent.stream([HumanMessage(content="今年入库金额")])]
+
+    events = asyncio.run(ask())
+    body = "".join(e["text"] for e in events if e["type"] == "token")
+    assert body == "最终回答", "工具内部的模型输出混进了正文"
+    assert "内部计划JSON" not in body
+
+
+def test_internal_subgraph_stream_is_dropped_by_tag(monkeypatch):
+    """子图（编排器）的模型输出按 INTERNAL_RUN_TAG 丢掉，不进回答正文
+
+    子图用 graph.ainvoke(config={...}) 显式起跑，父 run 链断开，parent_ids 里没有外层
+    工具 run；只能靠 config 里继承下来的 tag 认领。计划 JSON、步骤结论都走这条。
+    """
+    monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
+    agent = ModelAgent("deepseek", "deepseek-chat", api_key="sk-1", tools=[])
+    agent.agent = _ReplayGraph(
+        [
+            {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": AIMessageChunk(content='{"steps": [{"kind": "sql"')},
+                "tags": [INTERNAL_RUN_TAG],
+            },
+            {
+                "event": "on_chat_model_stream",
+                "data": {"chunk": AIMessageChunk(content="最终回答")},
+                "tags": [],
+            },
+        ]
+    )
+
+    async def ask():
+        return [e async for e in agent.stream([HumanMessage(content="hi")])]
+
+    events = asyncio.run(ask())
+    body = "".join(e["text"] for e in events if e["type"] == "token")
+    assert body == "最终回答", "编排器的计划 JSON 混进了正文"
+
+
 def test_each_model_start_opens_a_new_segment(monkeypatch):
     """工具执行后模型再来一轮 = 新 segment，service 后续按它分段落库"""
     monkeypatch.setattr(chat_manager_module, "build_model", lambda *_a, **_k: _SpyMessagesModel())
@@ -588,6 +776,7 @@ def test_each_model_start_opens_a_new_segment(monkeypatch):
             _model_start(),
             {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="先想调工具")}},
             _model_end_tool_calls([{"name": "noop", "args": {}, "id": "call_1"}]),
+            _tool_start("noop", "run_1"),
             _tool_end("noop", "工具结果", call_id="call_1"),
             _model_start(),
             {"event": "on_chat_model_stream", "data": {"chunk": AIMessageChunk(content="最终答案")}},

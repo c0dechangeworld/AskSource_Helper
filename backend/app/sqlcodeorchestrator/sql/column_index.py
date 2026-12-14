@@ -57,7 +57,8 @@ def build_documents(database: str, items: list[dict]) -> list[dict]:
                     str(item.get("data_type") or ""), DATA_TYPE_MAX_BYTES
                 ),
                 "column_kind": common.truncate_utf8(
-                    str(item.get("column_kind") or "business"), 32
+                    # 缺省 unknown：判官没跑过 / 失败时不能冒充 business
+                    str(item.get("column_kind") or "unknown"), 32
                 ),
                 "is_primary": bool(item.get("is_primary")),
                 "is_foreign": bool(item.get("is_foreign")),
@@ -86,6 +87,7 @@ def build_schema(dim: int):
         DataType.VARCHAR,
         max_length=FIELD_TEXT_MAX_BYTES,
         enable_analyzer=True,
+        analyzer_params=common.ANALYZER_PARAMS,
     )
     schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
     schema.add_field("sparse_vector", DataType.SPARSE_FLOAT_VECTOR)
@@ -122,7 +124,12 @@ async def sync_columns(database: str, items: list[dict], removed_tables: list[st
     collection = cfg["column_collection"]
     client = await common.get_client()
     await common.ensure_collection(
-        client, collection, build_schema(dim), build_index_params(), dim
+        client,
+        collection,
+        build_schema(dim),
+        build_index_params(),
+        dim,
+        analyzer_field="field_text",
     )
 
     documents = build_documents(database, items)

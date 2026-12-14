@@ -366,7 +366,7 @@ watch(isLoggedIn, (v) => {
 
 <template>
   <aside
-    class="h-full flex flex-col overflow-hidden bg-gradient-to-b from-[#F7EDD3] via-[#EBE8C9] to-[#CBDCC3] border-r border-[#DAD6BE] select-none"
+    class="rail h-full flex flex-col overflow-hidden border-r select-none"
   >
     <!-- 顶部：AskSource Logo + Workspace 切换 + 折叠按钮（折叠时仅保留折叠按钮） -->
     <div

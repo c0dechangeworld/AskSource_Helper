@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import re
@@ -23,6 +24,8 @@ from pymilvus import (
     RRFRanker,
 )
 
+from app.failover import CircuitBreaker, Slot, default_classify, run_failover
+
 from .config import get_embedding_config, get_milvus_config
 
 logger = logging.getLogger(__name__)
@@ -30,6 +33,19 @@ logger = logging.getLogger(__name__)
 EMBED_BATCH = 64
 UPSERT_BATCH = 200
 DELETE_BATCH = 64
+
+# 两级 BM25 文本字段共用的分词配置，改这里等于同时改两个 collection。
+# - jieba + mode=search：长词再拆一层（「订单号」同时出「订单」「单号」「订单号」），召回更宽；
+# - hmm=True：词典外的业务词按概率切分，不会碎成单字；
+# - removepunct：jieba 把下划线、括号、箭头都留成独立 token（po_order → po/_/order），
+#   不去掉会往 BM25 词表里灌一堆无意义符号；
+# - lowercase：PO20250001 与 po20250001 落到同一个 token。
+# 不要往 dict 里塞自定义词条：实测加入 po_order / bill_no / shop_no 后，
+# shop_no 整个消失、po_order_entry 只剩 entry，召回反而变差。
+ANALYZER_PARAMS: dict[str, Any] = {
+    "tokenizer": {"type": "jieba", "dict": ["_default_"], "mode": "search", "hmm": True},
+    "filter": ["removepunct", "lowercase"],
+}
 
 _client: AsyncMilvusClient | None = None
 _client_loop_id: int | None = None
@@ -81,32 +97,24 @@ def _local_embed(texts: list[str], dim: int) -> list[list[float]]:
     return vectors
 
 
-async def embed_texts(texts: list[str]) -> list[list[float]]:
-    """OpenAI 路径按 EMBED_BATCH 分批生成稠密向量；本地哈希回退一次性生成。"""
-    if not texts:
-        return []
-    cfg = get_embedding_config()
-    dim = int(cfg["dim"])
-    vectors: list[list[float]] = []
+class EmbeddingUnavailable(Exception):
+    """主备 embedding 模型都不可用。
 
-    if cfg["api_key"] and cfg["base_url"]:
-        from langchain_openai import OpenAIEmbeddings
+    绝不静默回退本地哈希向量：配了真实模型却写进一批哈希向量，
+    会让整个 collection 的语义检索失效，而且没人会发现。
+    """
 
-        # 不传 dimensions：硅基流动等 OpenAI 兼容服务对 bge-m3 会直接返回 400。
-        # 维度由下面的 len(vector) != dim 校验兜底。
-        embeddings = OpenAIEmbeddings(
-            model=cfg["model"],
-            api_key=cfg["api_key"],
-            base_url=cfg["base_url"],
-            check_embedding_ctx_length=False,
-        )
-        for start in range(0, len(texts), EMBED_BATCH):
-            batch = texts[start : start + EMBED_BATCH]
-            vectors.extend(await embeddings.aembed_documents(batch))
-    else:
-        logger.warning("未配置 EMBEDDING_API_KEY/BASE_URL，dense_vector 回退本地哈希向量")
-        vectors = _local_embed(texts, dim)
 
+def _classify_embedding_error(exc: BaseException) -> tuple[str, str, str]:
+    """维度不符是「模型与 collection 契约不一致」，归 format：照样尝试备用模型。"""
+    if isinstance(exc, EmbeddingUnavailable):
+        return ("unavailable", str(exc), "")
+    if isinstance(exc, ValueError):
+        return ("format", str(exc), "")
+    return default_classify(exc)
+
+
+def _validate_dim(vectors: list[list[float]], dim: int) -> list[list[float]]:
     for vector in vectors:
         if len(vector) != dim:
             raise ValueError(
@@ -115,13 +123,114 @@ async def embed_texts(texts: list[str]) -> list[list[float]]:
     return vectors
 
 
-async def ensure_collection(
-    client: AsyncMilvusClient, collection: str, schema: Any, index_params: Any, dim: int
-) -> None:
-    """库不存在则建库；collection 不存在则按当前 schema 建，已存在只校验维度。
+async def _embed_batch(slot: Slot, batch: list[str], timeout: float) -> list[list[float]]:
+    from langchain_openai import OpenAIEmbeddings
 
-    维度不一致直接抛 ValueError，不自动 drop、不自动重建：
-    换维度必须换 collection 名或显式重建，避免误删已同步数据。
+    payload = slot.payload or {}
+    # 不传 dimensions：硅基流动等 OpenAI 兼容服务对 bge-m3 会直接返回 400。
+    # 维度由 _validate_dim 兜底。
+    embeddings = OpenAIEmbeddings(
+        model=payload.get("model", ""),
+        api_key=payload.get("api_key", ""),
+        base_url=payload.get("base_url", ""),
+        check_embedding_ctx_length=False,
+    )
+    try:
+        return await asyncio.wait_for(
+            embeddings.aembed_documents(batch), timeout=timeout
+        )
+    except asyncio.TimeoutError as exc:
+        raise EmbeddingUnavailable("调用超时（%.0fs）" % timeout) from exc
+    except Exception as exc:  # 网络 / 鉴权 / 5xx 一律当不可用，交给备用模型
+        raise EmbeddingUnavailable("%s: %s" % (exc.__class__.__name__, exc)) from exc
+
+
+async def embed_texts(
+    texts: list[str], *, breaker: CircuitBreaker | None = None
+) -> list[list[float]]:
+    """按 EMBED_BATCH 分批生成稠密向量：主模型 → 备用模型，主备都失败即抛错。
+
+    主备降级、超时、熔断统一走 app.failover；本函数只负责「怎么调 embedding」
+    和「怎么校验维度」。熔断默认每次调用新建（跨批共享），也可由调用方传入
+    以跨多次调用复用。
+    """
+    if not texts:
+        return []
+    cfg = get_embedding_config()
+    dim = int(cfg["dim"])
+
+    primary = cfg.get("primary") or {
+        "base_url": cfg.get("base_url", ""),
+        "api_key": cfg.get("api_key", ""),
+        "model": cfg.get("model", ""),
+    }
+    if not (primary.get("api_key") and primary.get("base_url")):
+        # 只有「一个模型都没配」才回退本地哈希；配了却失败绝不回退
+        logger.warning("未配置 EMBEDDING_API_KEY/BASE_URL，dense_vector 回退本地哈希向量")
+        return _local_embed(texts, dim)
+
+    slots = [Slot(role="primary", name=primary.get("model", ""), payload=primary)]
+    if cfg.get("backup_configured"):
+        backup = cfg["backup"]
+        slots.append(Slot(role="backup", name=backup.get("model", ""), payload=backup))
+
+    timeout = float(cfg.get("timeout") or 60.0)
+    if breaker is None:
+        breaker = CircuitBreaker(threshold=int(cfg.get("breaker_threshold") or 2))
+
+    vectors: list[list[float]] = []
+    for start in range(0, len(texts), EMBED_BATCH):
+        batch = texts[start : start + EMBED_BATCH]
+        outcome = await run_failover(
+            slots,
+            lambda slot, batch=batch: _embed_batch(slot, batch, timeout),
+            transform=lambda raw, dim=dim: _validate_dim(raw, dim),
+            breaker=breaker,
+            classify=_classify_embedding_error,
+            context="embedding 第 %d 批" % (start // EMBED_BATCH + 1),
+        )
+        if not outcome.ok:
+            raise EmbeddingUnavailable(
+                "embedding 主备都失败：%s"
+                % "；".join(
+                    "%s/%s: %s" % (a.role, a.error_type, a.message)
+                    for a in outcome.attempts
+                )
+            )
+        vectors.extend(outcome.value)
+    return vectors
+
+
+def _analyzer_mismatch(existing: Any, expected: dict[str, Any]) -> bool:
+    """已存在字段的分词配置是否与当前 ANALYZER_PARAMS 不一致。
+
+    describe_collection 回的 analyzer_params 是 JSON 字符串，解析失败按不一致处理：
+    宁可让人重建 collection，也不要在分词器没生效的情况下静默继续。
+    """
+    if isinstance(existing, str):
+        try:
+            existing = json.loads(existing)
+        except ValueError:
+            return True
+    if not isinstance(existing, dict):
+        return True
+    return existing != expected
+
+
+async def ensure_collection(
+    client: AsyncMilvusClient,
+    collection: str,
+    schema: Any,
+    index_params: Any,
+    dim: int,
+    *,
+    analyzer_field: str = "",
+) -> None:
+    """库不存在则建库；collection 不存在则按当前 schema 建，已存在则校验维度与分词器。
+
+    维度或分词器不一致直接抛 ValueError，不自动 drop、不自动重建：
+    换维度 / 换分词器必须换 collection 名或显式重建，避免误删已同步数据。
+    analyzer_field 传空串表示不校验分词器（仅维度）。
     """
     cfg = get_milvus_config()
     if cfg["db_name"] and cfg["db_name"] != "default":
@@ -135,13 +244,23 @@ async def ensure_collection(
         try:
             info = await client.describe_collection(collection)
             for field in info.get("fields") or []:
+                params = field.get("params") or {}
                 if field.get("name") == "dense_vector":
-                    existing = int(field.get("params", {}).get("dim") or 0)
+                    existing = int(params.get("dim") or 0)
                     if existing and existing != dim:
                         raise ValueError(
                             "Milvus collection %s 的 dense_vector 维度是 %d，"
                             "与当前 EMBEDDING_DIM=%d 不一致；请改回原维度，"
                             "或换个 collection 名重建索引" % (collection, existing, dim)
+                        )
+                if analyzer_field and field.get("name") == analyzer_field:
+                    # 分词器建在 schema 上，改不了已存在的 collection：
+                    # 不校验就会「代码改了 jieba、线上仍按旧分词器建索引」，且没有任何报错
+                    if _analyzer_mismatch(params.get("analyzer_params"), ANALYZER_PARAMS):
+                        raise ValueError(
+                            "Milvus collection %s 的 %s 分词器与当前 ANALYZER_PARAMS 不一致"
+                            "（已存在：%s）；分词器无法在线修改，请换 collection 名或先 drop 该 "
+                            "collection 再重建索引" % (collection, analyzer_field, params.get("analyzer_params"))
                         )
         except ValueError:
             raise

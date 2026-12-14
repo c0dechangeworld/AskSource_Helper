@@ -77,16 +77,91 @@ def get_milvus_config() -> dict[str, str]:
 
 @lru_cache
 def get_embedding_config() -> dict[str, Any]:
-    """稠密向量配置：model / dim / base_url / api_key。
+    """稠密向量配置：主模型 + 可选备用模型 + 超时 + 熔断阈值。
 
-    从 app/.env（经 Settings）读取，进程环境变量优先；
-    维度必须与 Milvus collection 的 dense_vector 严格一致；
-    未配置 api_key/base_url 时向量层回退到本地哈希向量（仅保证可跑通）。
+    主模型优先读 EMBEDDING_PRIMARY_*（与 EMBEDDING_BACKUP_* 对称），
+    缺项时回退到 app/.env 里的 EMBEDDING_MODEL / _BASE_URL / _API_KEY；
+    维度固定取 EMBEDDING_DIM，必须与 Milvus collection 的 dense_vector 严格一致。
+    主备都未配置 api_key/base_url 时向量层回退到本地哈希向量（仅保证可跑通）。
+
+    没配 EMBEDDING_BACKUP_* 就是单模型，失败即抛错，不静默降级。
+    备用模型返回的向量维度不一致会被判失败，不会悄悄写进维度固定的 collection。
     """
     settings = get_app_settings()
+    timeout = os.getenv("EMBEDDING_TIMEOUT", "").strip()
+    threshold = os.getenv("EMBEDDING_BREAKER_THRESHOLD", "").strip()
+
+    explicit = _judge_slot("EMBEDDING_PRIMARY")
+    primary = {
+        "base_url": explicit["base_url"] or settings.embedding_base_url,
+        "api_key": explicit["api_key"] or settings.embedding_api_key,
+        "model": explicit["model"] or settings.embedding_model,
+    }
+    backup = _judge_slot("EMBEDDING_BACKUP")
     return {
-        "model": settings.embedding_model,
+        # 顶层键与 primary 保持一致：service 用它算 embedding 签名，
+        # 两个 index 模块用它判断「是否走真实模型」，不能各说各的
+        "model": primary["model"],
         "dim": settings.embedding_dim,
-        "base_url": settings.embedding_base_url,
-        "api_key": settings.embedding_api_key,
+        "base_url": primary["base_url"],
+        "api_key": primary["api_key"],
+        "primary": primary,
+        "backup": backup,
+        "backup_configured": bool(
+            backup["base_url"] and backup["api_key"] and backup["model"]
+        ),
+        # 单批（EMBED_BATCH 条）的超时；实测全量 476 条约 15s，60s 足够
+        "timeout": float(timeout) if timeout else 60.0,
+        "breaker_threshold": int(threshold) if threshold else 2,
+    }
+
+
+# ---------------------------------------------------------------- 字段类别判官
+
+
+def _judge_slot(prefix: str) -> dict[str, str]:
+    return {
+        "base_url": os.getenv("%s_BASE_URL" % prefix, "").strip(),
+        "api_key": os.getenv("%s_API_KEY" % prefix, "").strip(),
+        "model": os.getenv("%s_MODEL" % prefix, "").strip(),
+    }
+
+
+def _settings_slot(prefix: str) -> dict[str, str]:
+    """从 Settings 取槽位：pydantic-settings 会读 app/.env（进程环境变量优先）。
+
+    判官不能用 _judge_slot 的裸 os.getenv——.env 只被 pydantic 解析、没注入
+    os.environ，那样读出来永远是空串，判官会被判成「未配置」。
+    """
+    settings = get_app_settings()
+    key = prefix.lower()
+    return {
+        "base_url": (getattr(settings, "%s_base_url" % key, "") or "").strip(),
+        "api_key": (getattr(settings, "%s_api_key" % key, "") or "").strip(),
+        "model": (getattr(settings, "%s_model" % key, "") or "").strip(),
+    }
+
+
+@lru_cache
+def get_judge_config() -> dict[str, Any]:
+    """字段类别判官的主备模型配置。
+
+    主备都配了才叫「主备降级」；只配一个就是单模型，失败即告警。
+    一个都没配时 judge_configured=False：判官不跑、字段保持 unknown，
+    并在重建结果里报出告警——不回退命名启发式。
+
+    timeout 默认 20s：实测判官正常响应 1~2s/表，20s 足够；
+    网关黑洞时 20s 就放弃，比 60s 快三倍。
+    breaker_threshold 默认 2：同一模型连续失败 2 次，本次刷新不再尝试它。
+    """
+    settings = get_app_settings()
+    primary = _settings_slot("TEXTTOSQL_JUDGE_PRIMARY")
+    backup = _settings_slot("TEXTTOSQL_JUDGE_BACKUP")
+    return {
+        "primary": primary,
+        "backup": backup,
+        "timeout": float(settings.texttosql_judge_timeout),
+        "breaker_threshold": int(settings.texttosql_judge_breaker_threshold),
+        "judge_configured": bool(primary["base_url"] and primary["api_key"] and primary["model"]),
+        "backup_configured": bool(backup["base_url"] and backup["api_key"] and backup["model"]),
     }

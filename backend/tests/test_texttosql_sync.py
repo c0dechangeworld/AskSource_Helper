@@ -3,6 +3,7 @@
 import asyncio
 
 from app.sqlcodeorchestrator.sql import column_index, index_common, table_index
+from app.sqlcodeorchestrator.sql.kind_judge import column_signature
 from app.sqlcodeorchestrator.sql.render import render_column_doc, render_table_summary
 from app.sqlcodeorchestrator.sql.schemas import (
     ColumnProfile,
@@ -19,6 +20,13 @@ SIG = "bge-m3/1024"
 DIM = 8
 
 
+def _judged(column: ColumnProfile, kind: str) -> ColumnProfile:
+    """模拟判官已判定：写入 kind 与对应签名。"""
+    column.kind = kind
+    column.kind_signature = column_signature(column)
+    return column
+
+
 def _profile() -> TableProfile:
     return TableProfile(
         table="po_order",
@@ -26,9 +34,9 @@ def _profile() -> TableProfile:
         primary_key=["id"],
         columns=[
             ColumnProfile(name="id", data_type="bigint", comment="主键", is_primary=True),
-            ColumnProfile(name="order_no", data_type="varchar(32)", comment="采购订单号"),
+            _judged(ColumnProfile(name="order_no", data_type="varchar(32)", comment="采购订单号"), "business"),
             ColumnProfile(name="supplier_id", data_type="bigint", comment="供应商ID", is_foreign=True),
-            ColumnProfile(name="created_at", data_type="datetime", comment="创建时间"),
+            _judged(ColumnProfile(name="created_at", data_type="datetime", comment="创建时间"), "technical"),
         ],
         relations=[
             RelationProfile(
@@ -300,3 +308,104 @@ def test_column_sync_dedups_table_count_and_deletes_whole_table(monkeypatch):
     # sync_columns 传的是未去重的原始列表，去重由 index_common.delete_tables 里的
     # dict.fromkeys 负责；这里断言原始入参，确认整表都在删除范围内
     assert deleted == [("c_v1", ["po_order"] * 4 + ["dropped"])]
+
+
+# ---------------------------------------------------------------- BM25 分词器（jieba）
+
+def _field_params(schema, name: str) -> dict:
+    for field in schema.fields:
+        if field.name == name:
+            return dict(field.to_dict().get("params") or {})
+    raise AssertionError("schema 里没有字段 %s" % name)
+
+
+def test_both_schemas_use_the_shared_jieba_analyzer():
+    """两级 BM25 文本字段必须共用 index_common.ANALYZER_PARAMS，且仍是 jieba 分词。"""
+    import json
+
+    expected = json.dumps(index_common.ANALYZER_PARAMS, sort_keys=True)
+
+    for module, field_name in (
+        (table_index, "summary_text"),
+        (column_index, "field_text"),
+    ):
+        params = _field_params(module.build_schema(DIM), field_name)
+        assert params.get("enable_analyzer") is True
+        analyzer = params.get("analyzer_params")
+        analyzer = json.loads(analyzer) if isinstance(analyzer, str) else analyzer
+        assert analyzer == index_common.ANALYZER_PARAMS
+        assert json.dumps(analyzer, sort_keys=True) == expected
+        assert analyzer["tokenizer"]["type"] == "jieba"
+        assert analyzer["tokenizer"]["mode"] == "search"
+        assert analyzer["filter"] == ["removepunct", "lowercase"]
+
+
+def test_ensure_collection_rejects_analyzer_mismatch(monkeypatch):
+    """已存在 collection 的分词器改不了：不一致必须抛错，不能静默按旧分词器继续。"""
+    monkeypatch.setattr(
+        index_common,
+        "get_milvus_config",
+        lambda: {"url": "", "token": "", "db_name": "default"},
+    )
+
+    class _SchemaClient:
+        def __init__(self, analyzer_params):
+            self.analyzer_params = analyzer_params
+            self.created = False
+
+        async def has_collection(self, collection):
+            return True
+
+        async def describe_collection(self, collection):
+            return {
+                "fields": [
+                    {"name": "dense_vector", "params": {"dim": DIM}},
+                    {
+                        "name": "summary_text",
+                        "params": {
+                            "max_length": 4096,
+                            "enable_analyzer": "true",
+                            "analyzer_params": self.analyzer_params,
+                        },
+                    },
+                ]
+            }
+
+        async def create_collection(self, **kwargs):
+            self.created = True
+
+    async def _run(analyzer_params):
+        client = _SchemaClient(analyzer_params)
+        await index_common.ensure_collection(
+            client,
+            "t_v2",
+            table_index.build_schema(DIM),
+            table_index.build_index_params(),
+            DIM,
+            analyzer_field="summary_text",
+        )
+        return client
+
+    import json
+
+    # 与当前配置一致：直接放行
+    ok = asyncio.run(_run(json.dumps(index_common.ANALYZER_PARAMS)))
+    assert ok.created is False
+
+    # 旧 collection 用的是 standard 分词器：必须报错要求重建
+    try:
+        asyncio.run(_run(json.dumps({"tokenizer": "standard"})))
+    except ValueError as exc:
+        assert "分词器" in str(exc)
+        assert "t_v2" in str(exc)
+    else:
+        raise AssertionError("分词器不一致必须抛 ValueError")
+
+    # analyzer_params 缺失或不是合法 JSON：同样按不一致处理
+    for broken in (None, "not-json"):
+        try:
+            asyncio.run(_run(broken))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("无法解析的 analyzer_params 必须按不一致处理")

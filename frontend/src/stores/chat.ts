@@ -20,11 +20,19 @@ export interface ToolCall {
   citations: ChatCitation[]
 }
 
+/** 分析过程时间线上的一步：思考段与工具调用按到达顺序排列 */
+export type AnalysisStep =
+  | { kind: 'thought'; text: string }
+  /** key 与 ToolCall 的配对键一致（call_id，缺 id 时为工具名），渲染时回查最新状态 */
+  | { kind: 'tool'; key: string; name: string; parent: string }
+
 export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
   /** 本轮的工具调用（按出现顺序，以 call_id 去重）：徽标据此逐个渲染 */
   toolCalls: ToolCall[]
+  /** 分析过程时间线（思考 + 工具，按到达顺序）；历史会话只重建工具步 */
+  steps: AnalysisStep[]
   /** 本轮工具返回的来源列表（按 [n] 编号升序）；历史会话从 tool_calls.citations_json 重建 */
   citations: ChatCitation[]
   /** 助手气泡是否还在接收增量 */
@@ -37,6 +45,10 @@ export interface ChatMessage {
   thinking: boolean
   /** 消息产生时刻（ISO）：本地发送取当前时间，历史恢复取后端落库时间 */
   created_at: string
+  /** 本轮开始时刻（ms，本地钟）：时间线头部「执行中 · Ns」的计时起点 */
+  startedAtMs: number
+  /** 本轮结束时刻（ms）：结束后头部显示总耗时，历史会话为 0（不显示） */
+  elapsedMs: number
   /** 本轮 LLM 的 token 用量；实时流由 usage 事件回填，历史从消息接口恢复 */
   turnUsage: TurnUsage | null
 }
@@ -96,12 +108,15 @@ function newMessage(
     role,
     content,
     toolCalls: [],
+    steps: [],
     citations: [],
     streaming: false,
     error: '',
     reasoning: '',
     thinking: false,
     created_at,
+    startedAtMs: 0,
+    elapsedMs: 0,
     turnUsage: null,
   }
 }
@@ -138,9 +153,14 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
     case 'token':
       bubble.content += event.text
       break
-    case 'reasoning':
+    case 'reasoning': {
       bubble.reasoning += event.text
+      // 时间线：思考增量并进紧邻的那一步；已被工具调用打断就另起一段
+      const last = bubble.steps[bubble.steps.length - 1]
+      if (last && last.kind === 'thought') last.text += event.text
+      else bubble.steps.push({ kind: 'thought', text: event.text })
       break
+    }
     case 'tool_start': {
       // 以 call_id 为主键（并行同名才能各亮一枚），个别上游无 id 时回退工具名
       const key = event.call_id || event.tool
@@ -152,15 +172,23 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
           state: 'running',
           citations: [],
         })
+        bubble.steps.push({
+          kind: 'tool',
+          key,
+          name: event.tool,
+          parent: event.parent_call_id || '',
+        })
       }
       break
     }
     case 'tool_end': {
-      // 乱序容错：没收到 start（理论上不会）也补一条再翻状态
-      const key = event.call_id || event.tool
-      const call = bubble.toolCalls.find((c) => (c.callId || c.name) === key)
+      // 首选 call_id 配对；个别链路（子图里手工 ainvoke 的工具）end 没有 id，
+      // 退化成关掉同名且仍在执行中的那一枚，避免它一直转圈
+      const call =
+        bubble.toolCalls.find((c) => (event.call_id ? c.callId === event.call_id : false)) ??
+        [...bubble.toolCalls].reverse().find((c) => c.name === event.tool && c.state === 'running')
       if (call) call.state = 'done'
-      else
+      else {
         bubble.toolCalls.push({
           callId: event.call_id,
           name: event.tool,
@@ -168,6 +196,14 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
           state: 'done',
           citations: [],
         })
+        bubble.steps.push({
+          kind: 'tool',
+          key: event.call_id || event.tool,
+          name: event.tool,
+          // tool_end 不带父链；没收到 start 的补记只能按顶层排
+          parent: '',
+        })
+      }
       break
     }
     case 'citations':
@@ -205,6 +241,7 @@ async function send(text: string, options: Options = {}): Promise<void> {
 
   const placeholder = newMessage('assistant', '')
   placeholder.streaming = true
+  placeholder.startedAtMs = Date.now()
   messages.value.push(placeholder)
   // 必须取数组里的响应式代理再改动它：直接改 placeholder（原始对象）不会触发视图更新
   const bubble = messages.value[messages.value.length - 1]
@@ -220,6 +257,8 @@ async function send(text: string, options: Options = {}): Promise<void> {
     bubble.error = e instanceof Error ? e.message : '对话失败'
   } finally {
     bubble.streaming = false
+    // 时间线头部结束后显示总耗时；中断/报错同样收口，不留活着的计时
+    if (bubble.startedAtMs) bubble.elapsedMs = Date.now() - bubble.startedAtMs
     busy.value = false
     controller = null
   }
@@ -260,6 +299,12 @@ async function loadSession(
             input: (tc.input_json as Record<string, unknown>) ?? {},
             state: 'done',
             citations: callCitations.sort((a, b) => a.index - b.index),
+          })
+          msg.steps.push({
+            kind: 'tool',
+            key: tc.call_id || tc.tool_name,
+            name: tc.tool_name,
+            parent: tc.parent_call_id || '',
           })
         }
         msg.citations.sort((a, b) => a.index - b.index)

@@ -65,5 +65,35 @@ class TextToSqlTableDoc(Base):
         )
 
 
+class TextToSqlJudgeAlert(Base):
+    """字段类别判官的失败告警。
+
+    判官不做静默降级：主备模型都不可用、或回复格式不合规时，
+    字段保持 unknown 并在这里留一条记录，管理员据此改配置 / 提示词 / 解析代码。
+    只追加不更新：同一张表反复失败要能看出历史。
+    """
+
+    __tablename__ = "texttosql_judge_alerts"
+
+    id: Mapped[int] = mapped_column(BIGINT, primary_key=True, autoincrement=True)
+    database_name: Mapped[str] = mapped_column(String(64))
+    table_name: Mapped[str] = mapped_column(String(128))
+    # primary / backup：失败发生在哪一级
+    role: Mapped[str] = mapped_column(String(16))
+    model: Mapped[str] = mapped_column(String(128), default="")
+    # unavailable（模型不可用）/ format（回复格式不合规，需要改提示词或解析代码）
+    error_type: Mapped[str] = mapped_column(String(32))
+    message: Mapped[str] = mapped_column(String(512), default="")
+    # 模型原始回复片段：格式错误时管理员要看它才能定位提示词问题
+    raw_response: Mapped[str] = mapped_column(MEDIUMTEXT, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
+        return (
+            f"<TextToSqlJudgeAlert id={self.id} table={self.table_name!r} "
+            f"role={self.role!r} type={self.error_type!r}>"
+        )
+
+
 
 

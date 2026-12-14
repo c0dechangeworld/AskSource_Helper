@@ -174,11 +174,13 @@ async def astream_chat(
         # 个别上游不返回 call_id，退化到按工具名配对（与前端协议一致）
         return call_id or tool
 
-    def _new_tool_call(tool: str, call_id: str) -> dict[str, Any]:
+    def _new_tool_call(tool: str, call_id: str, parent_call_id: str = "") -> dict[str, Any]:
         return {
             "seq": _next_seq(),
             "tool_name": tool,
             "call_id": call_id,
+            # 外层工具（如 data_orchestrator）的配对键：前端时间线据此缩进成子级
+            "parent_call_id": parent_call_id,
             "input": {},
             "result": "",
             "preview": "",
@@ -263,7 +265,7 @@ async def astream_chat(
             elif kind == "tool_start":
                 tool = event.get("tool", "")
                 call_id = event.get("call_id", "")
-                call = _new_tool_call(tool, call_id)
+                call = _new_tool_call(tool, call_id, event.get("parent_call_id", ""))
                 call["input"] = event.get("input") or {}
                 tool_calls.append(call)
                 pending_tools[_tool_key(tool, call_id)] = call
@@ -281,7 +283,7 @@ async def astream_chat(
                 key = _tool_key(tool, call_id)
                 call = pending_tools.pop(key, None) or _find_tool_call(key)
                 if call is None:  # 乱序容错：没收到 start 也按 end 补一条
-                    call = _new_tool_call(tool, call_id)
+                    call = _new_tool_call(tool, call_id, event.get("parent_call_id", ""))
                     tool_calls.append(call)
                 call.update(
                     tool_name=tool or call.get("tool_name", ""),

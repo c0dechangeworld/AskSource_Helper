@@ -1,8 +1,10 @@
 """系统提示词拼装：基础提示词 + 各分段。
 
 管理端「生成系统提示词」接口调用它拼出完整提示词并保存；运行时直接使用
-已保存的提示词，不再二次拼装。生成的提示词不再附带当天日期，也不拼接
-trust_hint。XML 分块规则见 app.xml_blocks。
+已保存的提示词，不再二次拼装。生成的提示词与保存的提示词都不含当天日期
+（每天变化会让前缀缓存从那一行起整段失效，hash 也按去掉日期后计算），
+当前日期只由 current_datetime 工具在需要时取。
+XML 分块规则见 app.xml_blocks。
 """
 
 import hashlib
@@ -69,7 +71,7 @@ def section_header(key: str, trust_level: str, hint: str | None = None) -> str:
 
 
 def date_line(now: datetime | None = None) -> str:
-    """旧版兼容辅助：生成 `<time>今天是 ...（北京时间）。</time>`；新提示词不再追加。"""
+    """旧版兼容辅助：生成 `<time>今天是 ...（北京时间）。</time>`；提示词与请求都不再拼它。"""
     moment = (now or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
     text = f"今天是 {moment:%Y-%m-%d} {_WEEKDAYS[moment.weekday()]}（北京时间）。"
     return xml_block("time", text, inline=True)

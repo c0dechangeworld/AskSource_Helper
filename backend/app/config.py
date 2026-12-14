@@ -62,6 +62,21 @@ class Settings(BaseSettings):
     embedding_base_url: str = ""
     embedding_api_key: str = ""
 
+    # ---- Text-to-SQL 字段类别判官（OpenAI 兼容 Chat）----
+    # 与 Embedding 同样走 Settings：pydantic-settings 读 .env 但不注入 os.environ，
+    # 判官若用裸 os.getenv 取值会永远读到空串、被判为「未配置」。
+    # 主备都配齐才算主备降级；只配主模型即单模型，失败直接告警。
+    texttosql_judge_primary_base_url: str = ""
+    texttosql_judge_primary_api_key: str = ""
+    texttosql_judge_primary_model: str = ""
+    texttosql_judge_backup_base_url: str = ""
+    texttosql_judge_backup_api_key: str = ""
+    texttosql_judge_backup_model: str = ""
+    # 单表判定超时（秒）：正常 1~2s，20s 兜住网关黑洞
+    texttosql_judge_timeout: float = 20.0
+    # 同一模型连续失败达阈值，本次刷新不再尝试它
+    texttosql_judge_breaker_threshold: int = 2
+
 
 @lru_cache
 def get_app_settings() -> Settings:

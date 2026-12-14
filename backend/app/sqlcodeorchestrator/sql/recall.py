@@ -53,7 +53,9 @@ class FieldHit:
             column=str(row.get("column_name") or ""),
             comment=str(row.get("column_comment") or ""),
             data_type=str(row.get("data_type") or ""),
-            kind=str(row.get("column_kind") or "business"),
+            # 缺省必须是 unknown 而不是 business：判官失败时字段没有类别，
+            # 默认成 business 等于悄悄把未判定的字段当成业务字段
+            kind=str(row.get("column_kind") or "unknown"),
             score=0.0,
             text=str(row.get("field_text") or ""),
         )
@@ -138,7 +140,9 @@ def merge_recall(
         target = merged[table]
         target.fields = picked
         target.field_score = picked[0].score if picked else 0.0
-        # technical 不计入覆盖度：否则 create_time 这类字段能凭空凑满 1.0
+        # technical 不计入覆盖度：否则 create_time 这类字段能凭空凑满 1.0。
+        # unknown（判官没跑过 / 失败）按非技术字段算：不降权、不排除，
+        # 保证判官缺席时字段仍可被检索到，而不是被静默当成技术字段沉底
         covered = sum(1 for hit in picked if hit.kind != "technical")
         target.coverage = min(1.0, covered / float(COVERAGE_FIELDS))
 

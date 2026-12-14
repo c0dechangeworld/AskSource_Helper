@@ -3,6 +3,7 @@ import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { MarkdownItVueStreaming } from 'markdown-it-vue3'
 import 'markdown-it-vue3/dist/markdown-it-vue3.css'
 import { downloadArtifact } from '../api/artifacts'
+import { useTheme } from '../stores/theme'
 
 const props = withDefaults(
   defineProps<{
@@ -14,6 +15,9 @@ const props = withDefaults(
 
 /** 通知父组件打开右侧来源列表；参数 [n] 暂只用于未来按编号定位 */
 const emit = defineEmits<{ (e: 'cite', index: number): void }>()
+
+/** markdown-it-vue3 的 theme 默认 'auto' 会退回自带深色皮肤，必须显式跟随当前主题 */
+const { effective: theme } = useTheme()
 
 const root = ref<HTMLElement | null>(null)
 let observer: MutationObserver | null = null
@@ -125,16 +129,32 @@ onBeforeUnmount(() => observer?.disconnect())
 
 <template>
   <div ref="root" class="chat-markdown" @click="onClick">
-    <MarkdownItVueStreaming :content="content" :streaming="!final" />
+    <MarkdownItVueStreaming :content="content" :streaming="!final" :theme="theme" />
   </div>
 </template>
 
 <style scoped>
+/* 颜色统一走 stone 色阶变量：深色主题在 style.css 里把色阶整体反转，
+   这里不再写死浅色值，否则深色下标题/加粗/表格会糊在背景里 */
 .chat-markdown {
+  --md-fg: var(--c-stone-700);
+  --md-strong: var(--c-stone-800);
+  --md-muted: var(--c-stone-500);
+  --md-line: var(--c-stone-200);
+  --md-line-soft: var(--c-stone-100);
+  --md-surface: var(--c-stone-100);
+
   font-size: 14px;
   line-height: 1.75;
-  color: #44403c;
+  color: var(--md-fg);
   word-break: break-word;
+}
+
+/* markdown-it-vue3 自带 .markdown-body 底色（深色皮肤是纯黑），
+   交还给外层容器，避免聊天气泡里出现一块色差 */
+.chat-markdown :deep(.markdown-body) {
+  background-color: transparent;
+  color: inherit;
 }
 
 .chat-markdown :deep(p) {
@@ -147,7 +167,7 @@ onBeforeUnmount(() => observer?.disconnect())
   margin: 0.9em 0 0.4em;
   font-weight: 650;
   line-height: 1.35;
-  color: #292524;
+  color: var(--md-strong);
 }
 .chat-markdown :deep(h1) {
   font-size: 1.28em;
@@ -174,27 +194,27 @@ onBeforeUnmount(() => observer?.disconnect())
   padding-left: 0.15em;
 }
 .chat-markdown :deep(li::marker) {
-  color: #a8a29e;
+  color: var(--md-muted);
 }
 .chat-markdown :deep(blockquote) {
   margin: 0.8em 0;
   padding: 0.1em 0 0.1em 0.9em;
-  border-left: 3px solid #e7e5e4;
-  color: #78716c;
+  border-left: 3px solid var(--md-line);
+  color: var(--md-muted);
 }
 .chat-markdown :deep(a) {
-  color: #57534e;
+  color: var(--c-stone-600);
   text-decoration: underline;
-  text-decoration-color: #d6d3d1;
+  text-decoration-color: var(--c-stone-300);
   text-underline-offset: 3px;
 }
 .chat-markdown :deep(a:hover) {
-  color: #292524;
-  text-decoration-color: #a8a29e;
+  color: var(--md-strong);
+  text-decoration-color: var(--c-stone-400);
 }
 .chat-markdown :deep(strong) {
   font-weight: 650;
-  color: #292524;
+  color: var(--md-strong);
 }
 .chat-markdown :deep(:first-child) {
   margin-top: 0;
@@ -216,10 +236,10 @@ onBeforeUnmount(() => observer?.disconnect())
   height: 17px;
   margin: 0 1px;
   padding: 0 4px;
-  border: 1px solid #e7e5e4;
+  border: 1px solid var(--md-line);
   border-radius: 999px;
-  background: #f5f5f4;
-  color: #78716c;
+  background: var(--md-surface);
+  color: var(--md-muted);
   font-size: 10.5px;
   line-height: 1;
   vertical-align: 1px;
@@ -227,14 +247,14 @@ onBeforeUnmount(() => observer?.disconnect())
   transition: background 0.15s, color 0.15s, border-color 0.15s;
 }
 .chat-markdown :deep(.cite-chip:hover) {
-  border-color: #d6d3d1;
-  background: #e7e5e4;
-  color: #44403c;
+  border-color: var(--c-stone-300);
+  background: var(--md-line);
+  color: var(--md-fg);
 }
 
 .chat-markdown :deep(.md-table-wrap) {
   margin: 0.8em 0;
-  border: 1px solid #e7e5e4;
+  border: 1px solid var(--md-line);
   border-radius: 10px;
   overflow-x: auto;
 }
@@ -246,15 +266,15 @@ onBeforeUnmount(() => observer?.disconnect())
 .chat-markdown :deep(th),
 .chat-markdown :deep(td) {
   padding: 0.5em 0.7em;
-  border-bottom: 1px solid #f0efed;
+  border-bottom: 1px solid var(--md-line-soft);
   text-align: left;
 }
 .chat-markdown :deep(th) {
-  background: #fafaf9;
+  background: var(--md-surface);
   font-weight: 600;
-  color: #57534e;
+  color: var(--c-stone-600);
 }
 .chat-markdown :deep(tr:nth-child(even) td) {
-  background: #fafaf9;
+  background: var(--md-surface);
 }
 </style>

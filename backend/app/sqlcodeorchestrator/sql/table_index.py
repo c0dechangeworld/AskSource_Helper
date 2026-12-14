@@ -92,6 +92,7 @@ def build_schema(dim: int):
         DataType.VARCHAR,
         max_length=SUMMARY_TEXT_MAX_BYTES,
         enable_analyzer=True,
+        analyzer_params=common.ANALYZER_PARAMS,
     )
     schema.add_field("dense_vector", DataType.FLOAT_VECTOR, dim=dim)
     schema.add_field("sparse_vector", DataType.SPARSE_FLOAT_VECTOR)
@@ -126,7 +127,12 @@ async def sync_tables(database: str, items: list[dict], removed_tables: list[str
     collection = cfg["table_collection"]
     client = await common.get_client()
     await common.ensure_collection(
-        client, collection, build_schema(dim), build_index_params(), dim
+        client,
+        collection,
+        build_schema(dim),
+        build_index_params(),
+        dim,
+        analyzer_field="summary_text",
     )
 
     documents = build_documents(database, items)

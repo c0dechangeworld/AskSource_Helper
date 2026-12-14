@@ -233,6 +233,7 @@ def test_astream_places_system_prompt_before_history():
     assert isinstance(messages[0], SystemMessage)
     assert "SYS" in messages[0].content
     assert messages[1] is human
+    assert "今天是" not in messages[0].content, "日期不进提示词，否则跨天废掉前缀缓存"
 
 
 def test_generate_route_registered_and_admin_only():

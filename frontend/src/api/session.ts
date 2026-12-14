@@ -29,6 +29,8 @@ export interface ToolCallDto {
   seq: number
   tool_name: string
   call_id: string
+  /** 外层工具调用的配对键；空串=顶层，前端据此缩进时间线 */
+  parent_call_id?: string
   created_at: string
   turn_id?: number | null
   segment_id?: number | null

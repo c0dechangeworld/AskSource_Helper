@@ -196,6 +196,17 @@ export interface VectorSyncResult {
   column?: { collection?: string; tables?: number; documents?: number; removed_tables?: number }
 }
 
+/** 判官单次失败的告警：error_type=format 说明提示词/解析代码有问题，unavailable 说明模型不可用 */
+export interface JudgeAlert {
+  table: string
+  role: 'primary' | 'backup' | string
+  model: string
+  error_type: 'format' | 'unavailable' | string
+  message: string
+  /** 模型原始回复片段：format 错误时管理员靠它定位提示词问题 */
+  raw?: string
+}
+
 /** POST /texttosql/refresh：重建描述 + 按变动增量同步向量库（仅管理员） */
 export interface RefreshResult {
   database: string
@@ -212,6 +223,18 @@ export interface RefreshResult {
   vector: VectorSyncResult
   /** 向量同步失败时的错误摘要；空串表示成功 */
   vector_error: string
+  /** 字段类别判官统计；configured=false 说明判官没配，字段全部保持 unknown */
+  judge?: {
+    configured?: boolean
+    backup_configured?: boolean
+    tables_judged?: number
+    tables_cached?: number
+    tables_failed?: number
+    columns_judged?: number
+    columns_unknown?: number
+  }
+  /** 判官失败告警：非空说明有字段没判成，需要管理员处理 */
+  judge_alerts?: JudgeAlert[]
 }
 
 /** 增量重建描述并把变动表同步进 Milvus（仅管理员，普通用户 403） */
@@ -228,5 +251,20 @@ export function rebuildVectorIndex(): Promise<{
   vector_error?: string
 }> {
   return request('/texttosql/vector-index', { method: 'POST', withAuth: true })
+}
+
+/** 判官失败告警（仅管理员）：字段类别没判成时在这里留痕 */
+export interface JudgeAlertRecord extends JudgeAlert {
+  id: number
+  raw_response: string
+  created_at: string
+}
+
+/** GET /texttosql/judge-alerts：最近的判官失败告警（仅管理员） */
+export function listJudgeAlerts(limit = 50): Promise<JudgeAlertRecord[]> {
+  return request<JudgeAlertRecord[]>(`/texttosql/judge-alerts?limit=${limit}`, {
+    method: 'GET',
+    withAuth: true,
+  })
 }
 

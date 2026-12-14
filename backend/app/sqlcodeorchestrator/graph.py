@@ -40,6 +40,8 @@ from urllib.parse import quote
 
 from langgraph.graph import END, START, StateGraph
 
+from app.graph.stream_protocol import INTERNAL_RUN_TAG
+
 from .code.rendering import format_size
 
 from .journal import RunJournal, logging_enabled
@@ -227,8 +229,15 @@ async def run_orchestrator(
     try:
         graph = build_graph(deps, journal)
         try:
+            # tags 会沿 config 继承给图内所有 run（含模型调用）：外层 ModelAgent 据此把
+            # 编排器自己的模型输出整帧丢掉，否则计划 JSON、步骤结论会漏进回答正文。
+            # 这里显式传 config 会断开父 run 链，只靠 parent_ids 判断不住，故必须打 tag。
             state = await graph.ainvoke(
-                initial, config={"recursion_limit": RECURSION_LIMIT}
+                initial,
+                config={
+                    "recursion_limit": RECURSION_LIMIT,
+                    "tags": [INTERNAL_RUN_TAG],
+                },
             )
         except Exception as exc:
             if journal is not None:
