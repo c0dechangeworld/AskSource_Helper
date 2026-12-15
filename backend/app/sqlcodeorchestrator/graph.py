@@ -30,15 +30,16 @@
 
 from __future__ import annotations
 
-import functools
 import logging
 import time
 from collections.abc import Hashable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 from langgraph.graph import END, START, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.runtime import Runtime
 
 from app.graph.stream_protocol import INTERNAL_RUN_TAG
 
@@ -68,7 +69,9 @@ __all__ = [
     "DEFAULT_DEADLINE_S",
     "ENVELOPE_LIMIT",
     "OrchestratorResult",
+    "OrchestratorRun",
     "build_graph",
+    "get_graph",
     "render_result",
     "run_orchestrator",
 ]
@@ -119,20 +122,35 @@ def _clip_lines(text: str, limit: int) -> str:
     return "\n".join(kept) + "\n…（已截断）"
 
 
-def _instrumented(name: str, node: Any, journal: RunJournal | None) -> Any:
-    """给节点套一层日志：记录它看到的完整 state、返回的更新、耗时与异常。
+@dataclass
+class OrchestratorRun:
+    """一次编排的运行期上下文，经 ainvoke(context=...) 交给节点。
 
-    不把日志写进节点内部：一是每个节点都要重复一遍，二是节点里的早退分支多，
-    包在节点外层才能保证「任何一条返回路径」都被记录。
+    图只编译一次（见 get_graph），所有随请求变化的东西都放这里：deps 是本轮模型 /
+    会话 / 回调，journal 是本轮运行日志。节点因此不持有任何请求级状态。
     """
-    if journal is None:
-        return node
 
-    async def wrapped(state: OrchestratorState) -> dict[str, Any]:
+    deps: OrchestratorDeps
+    journal: RunJournal | None = None
+
+
+def _node_fn(name: str, node: Any) -> Any:
+    """把节点接到运行期上下文：deps 与 journal 都在调用时从 runtime.context 取。
+
+    节点签名仍是 (state, *, deps)，这里只做适配；journal 非空时顺带包一层日志，
+    记录它看到的完整 state、返回的 update、耗时与异常 —— 节点内部早退分支多，
+    包在外层才能保证「任何一条返回路径」都被记录。
+    """
+
+    async def wrapped(state: OrchestratorState, runtime: Runtime[OrchestratorRun]) -> dict[str, Any]:
+        run = runtime.context
+        journal = run.journal
+        if journal is None:
+            return await node(state, deps=run.deps)
         journal.node_start(name, dict(state))
         started = time.perf_counter()
         try:
-            update = await node(state)
+            update = await node(state, deps=run.deps)
         except Exception as exc:
             journal.node_error(
                 name, "%s: %s" % (type(exc).__name__, exc), round((time.perf_counter() - started) * 1000)
@@ -144,22 +162,26 @@ def _instrumented(name: str, node: Any, journal: RunJournal | None) -> Any:
     return wrapped
 
 
-def build_graph(deps: OrchestratorDeps, journal: RunJournal | None = None) -> Any:
-    """按依赖编译 Plan-ReAct 图；每次调用一份（deps 内是本次请求的模型与会话）。
+# 编译产物：状态 OrchestratorState、上下文 OrchestratorRun，输入输出同状态。
+# 显式标注（而不写 Any）是为了让 IDE / 类型检查能解析到 ainvoke 等成员。
+CompiledOrchestratorGraph = CompiledStateGraph[
+    OrchestratorState, OrchestratorRun, OrchestratorState, OrchestratorState
+]
 
-    journal 非空时每个节点都会被包一层，把输入 state / 输出 update / 耗时写进运行日志。
+
+def build_graph() -> CompiledOrchestratorGraph:
+    """编译 Plan-ReAct 图：只描述拓扑，不绑定任何一次请求的依赖。
+
+    依赖走 ainvoke(context=OrchestratorRun(...)) 注入，所以编译产物可以全局复用；
+    内部改用 get_graph 取单例，这个方法只留给「确实要一张独立图」的场景。
     """
-    graph = StateGraph(OrchestratorState)
+    graph = StateGraph(OrchestratorState, context_schema=OrchestratorRun)
 
-    graph.add_node(NODE_PLAN, _instrumented(NODE_PLAN, functools.partial(plan_node, deps=deps), journal))
-    graph.add_node(NODE_SQL, _instrumented(NODE_SQL, functools.partial(sql_node, deps=deps), journal))
-    graph.add_node(NODE_CODE, _instrumented(NODE_CODE, functools.partial(code_node, deps=deps), journal))
-    graph.add_node(
-        NODE_REPLAN, _instrumented(NODE_REPLAN, functools.partial(replan_node, deps=deps), journal)
-    )
-    graph.add_node(
-        NODE_ANSWER, _instrumented(NODE_ANSWER, functools.partial(answer_node, deps=deps), journal)
-    )
+    graph.add_node(NODE_PLAN, _node_fn(NODE_PLAN, plan_node))
+    graph.add_node(NODE_SQL, _node_fn(NODE_SQL, sql_node))
+    graph.add_node(NODE_CODE, _node_fn(NODE_CODE, code_node))
+    graph.add_node(NODE_REPLAN, _node_fn(NODE_REPLAN, replan_node))
+    graph.add_node(NODE_ANSWER, _node_fn(NODE_ANSWER, answer_node))
 
     graph.add_edge(START, NODE_PLAN)
 
@@ -177,7 +199,22 @@ def build_graph(deps: OrchestratorDeps, journal: RunJournal | None = None) -> An
 
     graph.add_conditional_edges(NODE_REPLAN, route_after_plan, entry_map)
     graph.add_edge(NODE_ANSWER, END)
-    return graph.compile()
+    return cast(CompiledOrchestratorGraph, graph.compile())
+
+
+_GRAPH: CompiledOrchestratorGraph | None = None
+
+
+def get_graph() -> CompiledOrchestratorGraph:
+    """进程内单例：首次调用编译一次，之后所有请求复用同一张图。
+
+    Pregel 图本身无状态：输入 state、config、context 都由每次 ainvoke 传入，
+    并发调用互不干扰；节点闭包里也没有请求级数据（见 _node_fn）。
+    """
+    global _GRAPH
+    if _GRAPH is None:
+        _GRAPH = build_graph()
+    return _GRAPH
 
 
 async def run_orchestrator(
@@ -227,17 +264,19 @@ async def run_orchestrator(
     )
 
     try:
-        graph = build_graph(deps, journal)
+        graph = get_graph()
         try:
             # tags 会沿 config 继承给图内所有 run（含模型调用）：外层 ModelAgent 据此把
             # 编排器自己的模型输出整帧丢掉，否则计划 JSON、步骤结论会漏进回答正文。
             # 这里显式传 config 会断开父 run 链，只靠 parent_ids 判断不住，故必须打 tag。
+            # 本次请求的 deps / journal 走 context 注入，图本身全局共用一张。
             state = await graph.ainvoke(
                 initial,
                 config={
                     "recursion_limit": RECURSION_LIMIT,
                     "tags": [INTERNAL_RUN_TAG],
                 },
+                context=OrchestratorRun(deps=deps, journal=journal),
             )
         except Exception as exc:
             if journal is not None:
