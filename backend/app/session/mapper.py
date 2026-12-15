@@ -38,6 +38,7 @@ def to_message_outs(
                 update={
                     "tool_calls": tools_by_message.get(row.id, []),
                     "turn_usage": usage,
+                    "reasoning_text": row.reasoning_text or "",
                 }
             )
         )

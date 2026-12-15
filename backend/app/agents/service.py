@@ -1,6 +1,7 @@
 """Agent 定义与提示词版本的数据读写；不负责 HTTP 状态码。"""
 
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -36,6 +37,9 @@ class AgentContext:
     model: str
     thinking: bool
     tool_names: list[str] | None
+    # None=注册表默认，[]=关闭审批，列表=点名；ttl_seconds 为 None 时回退全局配置
+    hitl_tools: list[str] | None = None
+    hitl_ttl_seconds: int | None = None
 
 
 def _agent_out(agent: Agent) -> AgentOut:
@@ -48,6 +52,7 @@ def _agent_out(agent: Agent) -> AgentOut:
         model=agent.model,
         thinking=agent.thinking,
         tool_names=agent.tool_names_json,
+        hitl=agent.hitl_json,
         active_prompt_version=agent.active_prompt_version,
         is_active=agent.is_active,
         created_at=agent.created_at,
@@ -98,6 +103,7 @@ async def create_agent(db: AsyncSession, payload: AgentCreate) -> AgentOut:
         model=payload.model,
         thinking=payload.thinking,
         tool_names_json=payload.tool_names,
+        hitl_json=payload.hitl,
         active_prompt_version=1 if payload.system_prompt else 0,
         is_active=True,
     )
@@ -131,6 +137,8 @@ async def update_agent(db: AsyncSession, agent_id: int, payload: AgentUpdate) ->
     fields = payload.model_dump(exclude_unset=True)
     if "tool_names" in fields:
         fields["tool_names_json"] = fields.pop("tool_names")
+    if "hitl" in fields:
+        fields["hitl_json"] = fields.pop("hitl")
 
     version = fields.get("active_prompt_version")
     if version is not None:
@@ -233,6 +241,7 @@ async def resolve_agent(db: AsyncSession, agent_key: str) -> AgentContext:
         )
     ).first()
 
+    hitl_tools, hitl_ttl = _parse_hitl(agent.hitl_json)
     return AgentContext(
         agent_id=agent.id,
         agent_key=agent.agent_key,
@@ -242,4 +251,24 @@ async def resolve_agent(db: AsyncSession, agent_key: str) -> AgentContext:
         model=agent.model,
         thinking=agent.thinking,
         tool_names=agent.tool_names_json,
+        hitl_tools=hitl_tools,
+        hitl_ttl_seconds=hitl_ttl,
     )
+
+
+def _parse_hitl(raw: dict[str, Any] | None) -> tuple[list[str] | None, int | None]:
+    """把 agents.hitl_json 映射成 (hitl_tools, ttl_seconds) 三态。
+
+    NULL → (None, None) 用注册表默认；{} → ([], None) 关闭审批（必须显式映射，
+    否则会被当成缺省走默认，语义正好相反）；带 tools 时点名覆盖（可扩到默认名单外）。
+    """
+    if raw is None:
+        return None, None
+    if not raw:
+        return [], None
+    tools: list[str] | None = None
+    if "tools" in raw:
+        tools = [str(name) for name in (raw.get("tools") or []) if str(name)]
+    ttl_raw = raw.get("ttl_seconds")
+    ttl = int(ttl_raw) if ttl_raw is not None else None
+    return tools, ttl

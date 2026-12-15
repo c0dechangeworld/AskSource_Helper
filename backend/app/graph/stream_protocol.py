@@ -18,6 +18,8 @@ frontend/src/api/chat.ts（及 stores/chat.ts 的消费分支）。
 | `tool_end`  | tool, call_id, preview, result, duration_ms | 徽标按 call_id 翻「完成」，preview 供展开查看，result 是完整调用结果（落库用），duration_ms 为工具耗时 | on_tool_end |
 | `citations` | tool, call_id, items          | 来源卡片按 index 去重累加           | on_tool_end 的 ToolMessage.artifact |
 | `usage`     | segment_id, input_tokens, output_tokens, total_tokens, input_token_details, output_token_details | 本段模型调用的 token 用量，后端汇总落 chat_turn | on_chat_model_end 的 AIMessage.usage_metadata |
+| `interrupt` | interrupt_id, message_id, thread_id, session_id, turn_id, mode, action_requests, expires_at, status | 显示审批卡，挂在 message_id 对应的气泡上 | 由 service 从 aget_state().interrupts 落库后构造 |
+| `interrupt_resolved` | interrupt_id, decisions | 卡片翻成已处理，不再显示按钮 | 由 service 在续跑开始时构造 |
 
 （meta / done / error 由 app.chat.service 编排，不经本模块。）
 
@@ -115,6 +117,47 @@ def ev_citations(
 ) -> dict[str, Any]:
     """构造 citations 事件：工具返回的结构化引用，items[].index 与正文里的 [n] 同号。"""
     return {"type": "citations", "tool": tool, "call_id": call_id, "items": items}
+
+
+def ev_interrupt(
+    *,
+    interrupt_id: str,
+    message_id: int,
+    thread_id: str,
+    session_id: int,
+    turn_id: int | None,
+    mode: str,
+    action_requests: list[dict[str, Any]],
+    expires_at: str,
+) -> dict[str, Any]:
+    """构造 interrupt 事件：图停在一个需要人决定的工具调用上。
+
+    action_requests 每项：name / args / description / call_id / allowed_decisions。
+    message_id 是这条 assistant 消息的 id，前端据此把卡片挂回气泡。
+    status 固定 pending，与 GET /chat/interrupts 的 InterruptOut 字段对齐。
+    """
+    return {
+        "type": "interrupt",
+        "interrupt_id": interrupt_id,
+        "message_id": message_id,
+        "thread_id": thread_id,
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "mode": mode,
+        "action_requests": action_requests,
+        "expires_at": expires_at,
+        "status": "pending",
+    }
+
+
+def ev_interrupt_resolved(
+    *, interrupt_id: str, decisions: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """构造 interrupt_resolved 事件：卡片翻成已处理，前端不再显示按钮。
+
+    decisions: [{"index": 0, "type": "approve"}, ...]，batched 模式一次可能多个。
+    """
+    return {"type": "interrupt_resolved", "interrupt_id": interrupt_id, "decisions": decisions}
 
 
 def ev_usage(usage: dict[str, Any], *, segment_id: int) -> dict[str, Any]:

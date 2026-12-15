@@ -12,13 +12,17 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.database import get_db
 from app.identity import CurrentUser, get_current_user
+from app.session import service as session_service
 
-from .schemas import ChatRequest
-from .service import astream_chat
+from . import interrupt_service
+from .schemas import ChatRequest, ChatResumeRequest, InterruptOut
+from .service import astream_chat, astream_resume
 
 router = APIRouter(tags=["chat"])
 
@@ -107,6 +111,17 @@ async def _event_stream(payload: ChatRequest, user_id: int) -> AsyncIterator[str
         yield _sse(event)
 
 
+async def _resume_stream(payload: ChatResumeRequest, user_id: int) -> AsyncIterator[str]:
+    """把 astream_resume 编成 SSE 帧（与 /chat 同一套事件消费逻辑）"""
+    events = astream_resume(
+        user_id=user_id,
+        interrupt_id=payload.interrupt_id,
+        decisions=[d.model_dump(exclude_none=True) for d in payload.decisions],
+    )
+    async for event in events:
+        yield _sse(event)
+
+
 @router.post("/chat", summary="SSE 流式问答")
 async def chat(
     payload: ChatRequest,
@@ -121,3 +136,33 @@ async def chat(
             "X-Accel-Buffering": "no",  # 关闭反向代理缓冲，否则会被攒成一次性响应
         },
     )
+
+
+@router.post("/chat/resume", summary="处理审批并续跑")
+async def resume(
+    payload: ChatResumeRequest,
+    current_user: CurrentUser = Depends(get_current_user),
+) -> StreamingResponse:
+    """text/event-stream：先回 meta + interrupt_resolved，再接续跑事件"""
+    return StreamingResponse(
+        _with_keepalive(_resume_stream(payload, current_user.id)),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get("/chat/interrupts", response_model=list[InterruptOut], summary="会话内未处理的审批")
+async def list_interrupts(
+    session_id: int,
+    current_user: CurrentUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[InterruptOut]:
+    """刷新页面/换标签页后恢复审批卡；只返回 pending 且未过期的行。"""
+    # chat router 没有 session router 的 _owned_session，直接查一次归属
+    session = await session_service.get_session(db, session_id, current_user.id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return await interrupt_service.list_pending(db, session_id)

@@ -154,6 +154,16 @@ def build_services(selected: list[str], reload: bool) -> list[Service]:
                     cmd=cmd,
                     cwd=BACKEND,
                     port=port,
+                    env=(
+                        {
+                            # langgraph 在 import 时读 os.getenv，必须进进程环境而不是 app/.env
+                            "LANGGRAPH_STRICT_MSGPACK": os.getenv(
+                                "LANGGRAPH_STRICT_MSGPACK", "true"
+                            )
+                        }
+                        if name == "app"
+                        else {}
+                    ),
                     health_url=f"http://127.0.0.1:{port}/health" if name == "auth" else f"http://127.0.0.1:{port}/",
                     ready_timeout=90.0 if name == "app" else 30.0,  # app 启动要预热模型池
                 )

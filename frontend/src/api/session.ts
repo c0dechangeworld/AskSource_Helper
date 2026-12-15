@@ -39,6 +39,10 @@ export interface ToolCallDto {
   preview?: string
   duration_ms?: number | null
   citations_json?: Array<Record<string, unknown>> | null
+  /** done / rejected / error；rejected 表示审批拒绝后合成的记录 */
+  status?: string
+  /** '' / approve / edit / reject / respond */
+  decision?: string
 }
 
 /** 消息所属轮次的 token 用量（来自 chat_turns） */
@@ -65,6 +69,8 @@ export interface SessionMessageDto {
   turn_id?: number | null
   tool_calls?: ToolCallDto[]
   turn_usage?: TurnUsageDto | null
+  /** 思考内容单行摘要；历史时间线只展示这一行，不可展开 */
+  reasoning_text?: string | null
 }
 
 /** 与后端 ContextUsageOut 对齐 */

@@ -6,7 +6,7 @@
 关系：chat_sessions 1 —— N chat_messages，删除会话时级联清掉消息。
 """
 
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, Text, func
@@ -102,6 +102,8 @@ class ChatMessage(Base):
     )
     # role=tools 时记录工具名；assistant 发起的 tool_call 名称也写这里
     tool_name: Mapped[str] = mapped_column(String(128), default="")
+    # 本轮思考内容的单行摘要（空白压成单个空格）；只用于历史时间线展示，不进对话上下文
+    reasoning_text: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     # 本次消息的 token 用量，0 表示未统计
     tokens: Mapped[int] = mapped_column(Integer, default=0)
     # 这条消息已被摘要覆盖：原文保留在库里供用户翻看，但不进对话上下文
@@ -145,10 +147,67 @@ class ChatToolCall(Base):
     preview: Mapped[str] = mapped_column(Text, default="")
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     citations_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    # done / rejected / error；rejected 表示审批拒绝后合成的记录，未真正执行工具
+    status: Mapped[str] = mapped_column(String(16), default="done")
+    # '' / approve / edit / reject / respond：人工审批决定
+    decision: Mapped[str] = mapped_column(String(16), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     def __repr__(self) -> str:  # pragma: no cover - 调试辅助
         return f"<ChatToolCall id={self.id} tool={self.tool_name!r} call_id={self.call_id!r}>"
+
+
+class ChatInterrupt(Base):
+    """一次工具级审批（HITL）：暂停时落 pending，续跑时更新同一行。
+
+    一轮只有一条 assistant 行；暂停时先建（允许空正文），续跑在原行追加正文与工具行，
+    审批状态单独由本表承载。所有 HITL 时间统一存 naive UTC（由 Python 写入），
+    不与 MySQL 会话时区 +08:00 的 NOW() 混用。
+    """
+
+    __tablename__ = "chat_interrupts"
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    session_id: Mapped[int] = mapped_column(
+        ForeignKey("chat_sessions.id", ondelete="CASCADE"), index=True
+    )
+    turn_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chat_turns.id", ondelete="SET NULL"), index=True, nullable=True
+    )
+    assistant_message_id: Mapped[int | None] = mapped_column(
+        ForeignKey("chat_messages.id", ondelete="CASCADE"), index=True, nullable=True
+    )
+    thread_id: Mapped[str] = mapped_column(String(128))
+    interrupt_id: Mapped[str] = mapped_column(String(128), unique=True)
+    mode: Mapped[str] = mapped_column(String(16), default="batched")
+    payload_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    context_json: Mapped[dict[str, Any]] = mapped_column(JSON)
+    decisions_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
+    # pending / resuming / resumed / rejected / expired
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 终态行对应的 checkpoint thread 已删除的时刻；NULL 表示还没删过
+    thread_deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    @property
+    def expires_at_iso(self) -> str:
+        """naive UTC → 带 Z 的 ISO 字符串，前端直接倒计时。"""
+        if self.expires_at is None:
+            return ""
+        return (
+            self.expires_at.replace(tzinfo=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+
+    def __repr__(self) -> str:  # pragma: no cover - 调试辅助
+        return (
+            f"<ChatInterrupt id={self.id} interrupt_id={self.interrupt_id!r} "
+            f"status={self.status}>"
+        )
 
 
 class ChatSummary(Base):

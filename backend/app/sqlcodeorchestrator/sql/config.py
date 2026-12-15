@@ -69,9 +69,6 @@ def get_milvus_config() -> dict[str, str]:
         "column_collection": os.getenv(
             "MILVUS_COLUMN_COLLECTION", "texttosql_column_docs_v1"
         ),
-        # 只给影子比对和旧 vector_index.py 用；新模块不读这个键。
-        # 删除旧模块时一起删掉，避免两套配置长期并存。
-        "collection": os.getenv("MILVUS_COLLECTION", "texttosql_table_docs"),
     }
 
 

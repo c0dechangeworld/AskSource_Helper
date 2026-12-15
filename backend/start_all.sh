@@ -13,6 +13,10 @@
 
 set -euo pipefail
 
+# LangGraph checkpoint 反序列化严格模式：必须在 langgraph import 前写进进程环境，
+# 不能写进 app/.env（pydantic-settings 不会把它注入 os.environ）。
+export LANGGRAPH_STRICT_MSGPACK="${LANGGRAPH_STRICT_MSGPACK:-true}"
+
 # 切到 backend 目录，保证 app / auth 包可导入
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"

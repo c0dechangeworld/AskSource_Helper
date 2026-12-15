@@ -77,6 +77,18 @@ class Settings(BaseSettings):
     # 同一模型连续失败达阈值，本次刷新不再尝试它
     texttosql_judge_breaker_threshold: int = 2
 
+    # ---- Human-in-the-Loop（工具级审批）----
+    hitl_enabled: bool = True
+    # 审批卡有效期：超过即 expired，前端只提示「已过期，请重新提问」
+    hitl_ttl_seconds: int = 900
+    # 抢占后多久没有心跳算失败：流式断开/进程重启时，resuming 超过这个时间标 expired
+    hitl_resume_grace_seconds: int = 120
+    # resuming 期间心跳间隔（必须明显小于 grace；长耗时工具/编排器靠它续命）
+    hitl_resume_heartbeat_seconds: int = 15
+    # checkpoint 落盘后端：sqlite（默认，跨重启可用）/ memory（测试用）
+    langgraph_checkpoint_backend: str = "sqlite"
+    langgraph_checkpoint_path: str = ""
+
 
 @lru_cache
 def get_app_settings() -> Settings:

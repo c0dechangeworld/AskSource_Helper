@@ -61,6 +61,7 @@ class AnalyzeDataArgs(BaseModel):
     icon="code",
     label="数据分析",
     max_calls=2,
+    requires_approval=True,
     # 已被 data_orchestrator 取代（code 节点直接复用 codeagent.run_task），
     # 保留注册只为兼容旧调用与测试，不再自动挂给主 agent。
     enabled_by_default=False,

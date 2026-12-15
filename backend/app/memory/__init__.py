@@ -6,7 +6,7 @@
 
 from .context import memory_context_ids, set_memory_context
 from .models import AgentMemory
-from .schemas import MemoryCreate, MemoryOut, MemorySearchHit, MemoryUpdate
+from .schemas import MemoryCreate, MemorySearchHit, MemoryUpdate
 from .service import (
     MemoryNotFound,
     create_memory,
@@ -20,7 +20,6 @@ __all__ = [
     "AgentMemory",
     "MemoryCreate",
     "MemoryNotFound",
-    "MemoryOut",
     "MemorySearchHit",
     "MemoryUpdate",
     "create_memory",

@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.chat.chat_manager import ChatConfigError, ChatManager
+from app.chat import interrupt_service
 from app.context import usage as context_usage_service
 from app.context.history_compactor import compact_history as compact_history_service
 from app.database import get_db
@@ -158,6 +159,13 @@ async def remove_session(
     current_user: CurrentUser = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    # 先校验归属再清理 checkpoint：不能在校验前按裸 session_id 删别人的 thread
+    session = await service.get_session(db, session_id, current_user.id)
+    if session is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
+    threads = await interrupt_service.drop_session_threads(db, session_id)
+    for tid in threads:
+        await ChatManager.forget_thread(tid)
     if not await service.delete_session(db, session_id, current_user.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="会话不存在")
     return Response(status_code=status.HTTP_204_NO_CONTENT)

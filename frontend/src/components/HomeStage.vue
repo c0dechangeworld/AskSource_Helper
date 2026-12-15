@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChatMarkdown from './ChatMarkdown.vue'
+import HitlApprovalCard from './HitlApprovalCard.vue'
 import SiteIcon from './SiteIcon.vue'
 import { useChat, type AnalysisStep, type ChatMessage } from '../stores/chat'
+import type { HitlDecision } from '../api/chat'
 import { useUi } from '../stores/ui'
 import { useWorkspace } from '../stores/workspace'
 import { useAuth } from '../stores/auth'
@@ -210,6 +212,7 @@ const {
   startedAt,
   sessionId,
   send,
+  resume,
   stop,
 } = useChat()
 /* 新会话默认归入当前选中的工作区 */
@@ -323,11 +326,44 @@ const canThink = computed(() => pickedModel.value?.supports_thinking === true)
 const thinking = computed(() => (canThink.value ? autoIdx.value === 1 : false))
 
 /* 思考过程块的展开状态：只记用户手动点过的条目，
-   其余按「还在流且还没出正文」自动展开，出正文后自动收起 */
+   其余按「还在流且还没出正文」或「等待人工确认」自动展开，出正文后自动收起 */
 const reasoningToggled = ref<Record<number, boolean>>({})
+/** 时间线条目的折叠状态：按「消息下标-步骤下标」记用户手动开关 */
+const thoughtToggled = ref<Record<string, boolean>>({})
+/** 工具条目默认折叠，且不自动展开 */
+const toolExpanded = ref<Record<string, boolean>>({})
+function stepKey(i: number, si: number): string {
+  return `${i}-${si}`
+}
+/** 思考进行中（还在流、尚无正文、且是时间线最后一步）自动展开，思考结束即自动折叠 */
+function isThoughtOpen(i: number, m: ChatMessage, si: number): boolean {
+  const manual = thoughtToggled.value[stepKey(i, si)]
+  if (manual !== undefined) return manual
+  return m.streaming && !m.content && si === m.steps.length - 1
+}
+function toggleThought(i: number, m: ChatMessage, si: number) {
+  thoughtToggled.value[stepKey(i, si)] = !isThoughtOpen(i, m, si)
+}
+/** 单行思考内容不允许展开（历史入库的思考本身就是单行） */
+function isThoughtExpandable(step: AnalysisStep): boolean {
+  if (step.kind !== 'thought') return false
+  if (step.expandable === false) return false
+  return step.text.trim().includes('\n')
+}
+function isToolOpen(i: number, si: number): boolean {
+  return toolExpanded.value[stepKey(i, si)] === true
+}
+function toggleTool(i: number, si: number) {
+  const key = stepKey(i, si)
+  toolExpanded.value[key] = !toolExpanded.value[key]
+}
+/** 本轮是否有待人工确认的审批（审批卡嵌在时间线里，此时必须保持展开） */
+function hasPendingApproval(m: ChatMessage): boolean {
+  return Boolean(m.interrupt) && !m.interruptDecision
+}
 function isReasoningOpen(i: number, m: ChatMessage): boolean {
   const manual = reasoningToggled.value[i]
-  return manual === undefined ? m.streaming && !m.content : manual
+  return manual === undefined ? (m.streaming && !m.content) || hasPendingApproval(m) : manual
 }
 function toggleReasoning(i: number, m: ChatMessage) {
   reasoningToggled.value[i] = !isReasoningOpen(i, m)
@@ -337,8 +373,9 @@ function toggleReasoning(i: number, m: ChatMessage) {
 
 /* ---------------- 分析过程时间线 ---------------- */
 
-/** 头部标题：执行中滚动计时，结束后固定为本轮总耗时；历史会话没有耗时就不显示 */
+/** 头部标题：执行中滚动计时，结束后固定为本轮总耗时；等待审批时单独提示 */
 function analysisTitle(m: ChatMessage): string {
+  if (hasPendingApproval(m) && !m.streaming) return '等待确认'
   const started = m.startedAtMs
   const ms = m.streaming
     ? Math.max(0, (now.value || Date.now()) - (started || now.value || Date.now()))
@@ -366,16 +403,51 @@ function stepRows(m: ChatMessage): StepRow[] {
   return m.steps.map((step) => ({ step, depth: depthOf(step) }))
 }
 
+/** 审批卡提交：按气泡上挂的 interrupt 发起续跑，事件合并回同一条气泡 */
+function onApprovalDecide(m: ChatMessage, decisions: HitlDecision[]) {
+  if (!m.interrupt) return
+  void resume(m.interrupt, decisions)
+}
+
+/** 工具步是否被人工拒绝（历史里显示「已拒绝」而不是「完成」） */
+function toolRejectedOf(m: ChatMessage, step: AnalysisStep): boolean {
+  if (step.kind !== 'tool') return false
+  const call = m.toolCalls.find((c) => (c.callId || c.name) === step.key)
+  return call?.status === 'rejected'
+}
+
 /** 工具步的实时状态：按配对键回查 toolCalls，结束/缺记录都按完成处理 */
 function toolStateOf(m: ChatMessage, step: AnalysisStep): 'running' | 'done' {
   if (step.kind !== 'tool') return 'done'
   return m.toolCalls.find((c) => (c.callId || c.name) === step.key)?.state ?? 'done'
 }
 
+/** 工具展开区内容：入参 JSON 与结果摘要；只有多行内容才允许展开 */
+function toolCallOf(m: ChatMessage, step: AnalysisStep) {
+  if (step.kind !== 'tool') return undefined
+  return m.toolCalls.find((c) => (c.callId || c.name) === step.key)
+}
+function toolArgsText(m: ChatMessage, step: AnalysisStep): string {
+  const args = toolCallOf(m, step)?.input ?? {}
+  if (!args || Object.keys(args).length === 0) return ''
+  try {
+    return JSON.stringify(args, null, 2)
+  } catch {
+    return String(args)
+  }
+}
+function toolResultText(m: ChatMessage, step: AnalysisStep): string {
+  return (toolCallOf(m, step)?.preview || '').trim()
+}
+function toolExpandable(m: ChatMessage, step: AnalysisStep): boolean {
+  return [toolArgsText(m, step), toolResultText(m, step)].some((t) => t.includes('\n'))
+}
+
 /** 行内摘要：思考步取思考正文，工具步优先取 SQL / 检索词这类最有信息量的入参 */
 function stepDetail(m: ChatMessage, step: AnalysisStep): string {
   const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim()
   if (step.kind === 'thought') return oneLine(step.text) || '…'
+  if (step.kind === 'approval') return ''
   const args = (m.toolCalls.find((c) => (c.callId || c.name) === step.key)?.input ??
     {}) as Record<string, unknown>
   for (const k of ['sql', 'query', 'question', 'table', 'url', 'path', 'goal', 'keyword', 'name']) {
@@ -527,6 +599,8 @@ watch(sessionId, (v, old) => {
   if (v === old) return
   // 展开态是按消息下记的，换会话后下标会指向另一条消息，直接作废
   reasoningToggled.value = {}
+  thoughtToggled.value = {}
+  toolExpanded.value = {}
   reasoningFollow.value = {}
   detailMode.value = 'chat'
   sourceMessageIndex.value = null
@@ -862,16 +936,50 @@ onBeforeUnmount(() => {
                   v-show="isReasoningOpen(i, m)"
                   :ref="(el) => setReasoningRef(i, el)"
                   @scroll="onReasoningScroll(i, $event)"
-                  class="relative max-h-72 overflow-y-auto scroll-thin"
+                  class="relative overflow-y-auto scroll-thin"
+                  :class="hasPendingApproval(m) ? 'max-h-[28rem]' : 'max-h-72'"
                 >
                   <!-- 连接线贯穿各步图标中心；图标用页面底色遮住线，做出时间轴效果 -->
                   <div class="absolute left-[8px] top-3 bottom-3 w-px bg-stone-200" aria-hidden="true"></div>
-                  <div
-                    v-for="(row, si) in stepRows(m)"
-                    :key="si"
-                    class="relative flex items-start gap-2.5 py-1"
-                    :style="row.depth ? { paddingLeft: `${row.depth * 18}px` } : undefined"
-                  >
+                  <template v-for="(row, si) in stepRows(m)" :key="si">
+                    <!-- 审批步：需要确认的条目直接嵌在时间线里 -->
+                    <div
+                      v-if="row.step.kind === 'approval'"
+                      class="relative flex items-start gap-2.5 py-1"
+                    >
+                      <span class="relative z-10 mt-[1px] grid h-4 w-4 shrink-0 place-items-center bg-white">
+                        <svg
+                          width="15"
+                          height="15"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.8"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          class="shrink-0 text-amber-500"
+                        >
+                          <path d="M12 9v4" />
+                          <path d="M12 17h.01" />
+                          <path d="M10.3 3.9 2.4 17.5A1.8 1.8 0 0 0 4 20h16a1.8 1.8 0 0 0 1.6-2.5L13.7 3.9a2 2 0 0 0-3.4 0Z" />
+                        </svg>
+                      </span>
+                      <div class="min-w-0 flex-1">
+                        <HitlApprovalCard
+                          v-if="m.interrupt"
+                          :interrupt="m.interrupt"
+                          :decision="m.interruptDecision"
+                          :busy="busy"
+                          embedded
+                          @decide="onApprovalDecide(m, $event)"
+                        />
+                      </div>
+                    </div>
+                    <div
+                      v-else
+                      class="relative flex items-start gap-2.5 py-1"
+                      :style="row.depth ? { paddingLeft: `${row.depth * 18}px` } : undefined"
+                    >
                     <!-- 子级竖线（与父级图标同一列，向上接父级）与接到本行图标的肘部 -->
                     <span
                       v-if="row.depth"
@@ -907,47 +1015,145 @@ onBeforeUnmount(() => {
                       </svg>
                     </span>
                     <div class="mt-[2px] min-w-0 flex-1">
-                      <div class="flex items-baseline gap-1.5 text-[13px] leading-[1.45]">
-                        <span class="shrink-0 font-medium text-stone-800">
-                          {{ row.step.kind === 'thought' ? '思考' : row.step.name }}
-                        </span>
-                        <span class="shrink-0 text-stone-300">·</span>
-                        <span class="min-w-0 truncate text-stone-500" :title="stepDetail(m, row.step)">
-                          {{ stepDetail(m, row.step) }}
-                        </span>
-                        <span
-                          v-if="row.step.kind === 'tool' && toolStateOf(m, row.step) === 'running'"
-                          class="dots shrink-0 text-stone-400"
-                        ></span>
-                      </div>
-                      <!-- 网页搜索的来源小卡：保留原功能，收在本步下方 -->
-                      <div
-                        v-if="toolCitations(m, row.step).length"
-                        class="mt-1.5 flex flex-wrap gap-1.5"
-                      >
-                        <template v-for="c in toolCitations(m, row.step)" :key="c.index">
-                          <a
-                            v-if="safeHttpUrl(c.url)"
-                            :href="c.url"
-                            target="_blank"
-                            rel="noopener noreferrer nofollow"
-                            :title="c.url"
-                            class="inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-600 transition hover:border-stone-300 hover:text-stone-900"
-                          >
-                            <SiteIcon :url="c.url" :size="14" />
-                            <span class="truncate">{{ c.title || sourceHost(c.url) || c.url }}</span>
-                          </a>
-                          <span
-                            v-else
-                            class="inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-500"
-                          >
-                            <SiteIcon :url="c.url" :size="14" />
-                            <span class="truncate">{{ c.title || c.url }}</span>
+                      <!-- 思考步：历史恢复只有单行摘要不可展开；实时流可悬停折叠/展开 -->
+                      <div v-if="row.step.kind === 'thought'">
+                        <div
+                          v-if="!isThoughtExpandable(row.step)"
+                          class="flex items-baseline gap-1.5 text-[13px] leading-[1.45]"
+                        >
+                          <span class="shrink-0 font-medium text-stone-800">思考</span>
+                          <span class="min-w-0 truncate text-stone-500" :title="stepDetail(m, row.step)">
+                            {{ stepDetail(m, row.step) }}
                           </span>
+                        </div>
+                        <template v-else>
+                        <button
+                          type="button"
+                          class="group/thought -mx-1 flex w-[calc(100%+0.5rem)] cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[13px] leading-[1.45] transition hover:bg-stone-100/70"
+                          :title="isThoughtOpen(i, m, si) ? '点击收起思考' : '点击展开思考'"
+                          @click="toggleThought(i, m, si)"
+                        >
+                          <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2.2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            class="shrink-0 text-stone-400 opacity-0 transition-all group-hover/thought:opacity-100"
+                            :class="isThoughtOpen(i, m, si) ? '' : '-rotate-90'"
+                          >
+                            <path d="m6 9 6 6 6-6" />
+                          </svg>
+                          <span class="shrink-0 font-medium text-stone-800 transition group-hover/thought:text-stone-950">思考</span>
+                          <span
+                            v-if="!isThoughtOpen(i, m, si)"
+                            class="min-w-0 truncate text-stone-500"
+                            :title="stepDetail(m, row.step)"
+                          >{{ stepDetail(m, row.step) }}</span>
+                        </button>
+                        <p
+                          v-show="isThoughtOpen(i, m, si)"
+                          class="mt-1 whitespace-pre-wrap break-words rounded-lg bg-stone-50 px-2.5 py-2 text-[12.5px] leading-[1.6] text-stone-600"
+                        >{{ row.step.text }}</p>
                         </template>
+                      </div>
+                      <div v-else>
+                        <button
+                          v-if="toolExpandable(m, row.step)"
+                          type="button"
+                          class="group/tool -mx-1 flex w-[calc(100%+0.5rem)] cursor-pointer items-baseline gap-1.5 rounded-md px-1 py-0.5 text-left text-[13px] leading-[1.45] transition hover:bg-stone-100/70"
+                          :title="isToolOpen(i, si) ? '点击收起' : '点击展开'"
+                          @click="toggleTool(i, si)"
+                        >
+                          <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2.2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            class="shrink-0 self-center text-stone-400 opacity-0 transition-all group-hover/tool:opacity-100"
+                            :class="isToolOpen(i, si) ? '' : '-rotate-90'"
+                          >
+                            <path d="m6 9 6 6 6-6" />
+                          </svg>
+                          <span class="shrink-0 font-medium text-stone-800 transition group-hover/tool:text-stone-950">{{ row.step.name }}</span>
+                          <span class="shrink-0 text-stone-300">·</span>
+                          <span class="min-w-0 truncate text-stone-500" :title="stepDetail(m, row.step)">
+                            {{ stepDetail(m, row.step) }}
+                          </span>
+                          <span
+                            v-if="toolRejectedOf(m, row.step)"
+                            class="shrink-0 self-center rounded-full bg-red-50 px-1.5 py-0.5 text-[10.5px] text-red-500"
+                          >已拒绝</span>
+                          <span
+                            v-else-if="toolStateOf(m, row.step) === 'running'"
+                            class="dots shrink-0 self-center text-stone-400"
+                          ></span>
+                        </button>
+                        <div v-else class="flex items-baseline gap-1.5 text-[13px] leading-[1.45]">
+                          <span class="shrink-0 font-medium text-stone-800">{{ row.step.name }}</span>
+                          <span class="shrink-0 text-stone-300">·</span>
+                          <span class="min-w-0 truncate text-stone-500" :title="stepDetail(m, row.step)">
+                            {{ stepDetail(m, row.step) }}
+                          </span>
+                          <span
+                            v-if="toolRejectedOf(m, row.step)"
+                            class="shrink-0 rounded-full bg-red-50 px-1.5 py-0.5 text-[10.5px] text-red-500"
+                          >已拒绝</span>
+                          <span
+                            v-else-if="toolStateOf(m, row.step) === 'running'"
+                            class="dots shrink-0 text-stone-400"
+                          ></span>
+                        </div>
+                        <div
+                          v-if="toolExpandable(m, row.step) && isToolOpen(i, si)"
+                          class="mt-1 space-y-1.5 rounded-lg bg-stone-50 px-2.5 py-2 text-[12px] leading-[1.55] text-stone-600"
+                        >
+                          <div v-if="toolArgsText(m, row.step)">
+                            <div class="text-[11px] text-stone-400">入参</div>
+                            <pre class="whitespace-pre-wrap break-words font-mono text-[11.5px] text-stone-600">{{ toolArgsText(m, row.step) }}</pre>
+                          </div>
+                          <div v-if="toolResultText(m, row.step)">
+                            <div class="text-[11px] text-stone-400">结果</div>
+                            <pre class="whitespace-pre-wrap break-words font-mono text-[11.5px] text-stone-600">{{ toolResultText(m, row.step) }}</pre>
+                          </div>
+                        </div>
+                        <!-- 网页搜索的来源小卡：保留原功能，收在本步下方 -->
+                        <div
+                          v-if="toolCitations(m, row.step).length"
+                          class="mt-1.5 flex flex-wrap gap-1.5"
+                        >
+                          <template v-for="c in toolCitations(m, row.step)" :key="c.index">
+                            <a
+                              v-if="safeHttpUrl(c.url)"
+                              :href="c.url"
+                              target="_blank"
+                              rel="noopener noreferrer nofollow"
+                              :title="c.url"
+                              class="inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-600 transition hover:border-stone-300 hover:text-stone-900"
+                            >
+                              <SiteIcon :url="c.url" :size="14" />
+                              <span class="truncate">{{ c.title || sourceHost(c.url) || c.url }}</span>
+                            </a>
+                            <span
+                              v-else
+                              class="inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-stone-200 bg-white px-2 py-0.5 text-[11px] text-stone-500"
+                            >
+                              <SiteIcon :url="c.url" :size="14" />
+                              <span class="truncate">{{ c.title || c.url }}</span>
+                            </span>
+                          </template>
+                        </div>
                       </div>
                     </div>
                   </div>
+                  </template>
                 </div>
               </div>
 
@@ -959,7 +1165,7 @@ onBeforeUnmount(() => {
                 class="px-1 py-0.5"
                 @cite="citeFromMessage(i)"
               />
-              <div v-else-if="!m.streaming && !m.error" class="px-1 py-0.5 text-[13.5px] text-stone-400">（无内容）</div>
+              <div v-else-if="!m.streaming && !m.error && !m.interrupt" class="px-1 py-0.5 text-[13.5px] text-stone-400">（无内容）</div>
 
               <p v-if="m.error" class="mt-2 text-[12.5px] text-red-500">{{ m.error }}</p>
               <p v-else-if="m.streaming && !m.content && !m.reasoning" class="mt-2 text-[12.5px] text-stone-400">

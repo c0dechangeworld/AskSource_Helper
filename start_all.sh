@@ -36,4 +36,8 @@ else
   exit 1
 fi
 
+# LangGraph checkpoint 反序列化严格模式：必须在 langgraph import 前写进进程环境，
+# 不能写进 app/.env（pydantic-settings 不会把它注入 os.environ）。
+export LANGGRAPH_STRICT_MSGPACK="${LANGGRAPH_STRICT_MSGPACK:-true}"
+
 exec "$PY" scripts/run_stack.py "$@"

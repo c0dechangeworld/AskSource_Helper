@@ -70,10 +70,6 @@ class TableData:
     def __len__(self) -> int:
         return len(self.rows)
 
-    @property
-    def is_empty(self) -> bool:
-        return not self.columns and not self.rows
-
 
 # ------------------------------------------------------------------ 输入归一
 

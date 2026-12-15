@@ -20,6 +20,9 @@ dependencies = [
     "PyJWT>=2.8",
     "langchain>=1.0",
     "langchain-openai>=0.2",
+    # HITL：图暂停/续跑需要 checkpoint；默认落 sqlite（跨重启可用）
+    "langgraph-checkpoint-sqlite>=3",
+    "aiosqlite>=0.20",
     "tiktoken>=0.7",
     # Excel 导出（app/excel_export.py）：只用来写 xlsx，不引 pandas/numpy
     "openpyxl>=3.1",

@@ -75,8 +75,6 @@ def test_unauthenticated_user_docs_is_401():
 
 
 def test_list_agent_docs_uses_or_for_scoped_and_global():
-    from sqlalchemy import select
-
     from app.context.service import list_agent_docs
 
     calls = []

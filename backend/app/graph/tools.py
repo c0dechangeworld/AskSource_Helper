@@ -30,6 +30,8 @@ __all__ = [
     "ToolSpec",
     "register_tool",
     "list_tool_specs",
+    "iter_tool_specs",
+    "all_tool_names",
     "get_tool_spec",
     "get_tool",
     "get_tools",
@@ -82,6 +84,8 @@ class ToolSpec(BaseModel):
     needs_root: bool = False
     # 是否在 get_tools() 不点名时被自动挂进模型图
     enabled_by_default: bool = True
+    # 执行前是否需要人工审批：只是默认策略，实际是否暂停由 agent 配置与请求上下文决定
+    requires_approval: bool = False
 
     @property
     def auto_mount(self) -> bool:
@@ -146,6 +150,7 @@ def register_tool(
     requires_env: list[str] | None = None,
     needs_root: bool = False,
     enabled_by_default: bool = True,
+    requires_approval: bool = False,
     example: str = "",
     name: str | None = None,
     description: str | None = None,
@@ -225,6 +230,7 @@ def register_tool(
             requires_env=tuple(str(e).strip() for e in (requires_env or ()) if str(e).strip()),
             needs_root=needs_root,
             enabled_by_default=enabled_by_default,
+            requires_approval=requires_approval,
         )
         return tool_cls
 
@@ -249,6 +255,16 @@ def list_tool_specs(
         ),
         key=lambda s: s.name,
     )
+
+
+def iter_tool_specs() -> Iterable[tuple[str, ToolSpec]]:
+    """遍历注册表；HITL 默认名单由此派生，别再手写常量。"""
+    return _TOOL_REGISTRY.items()
+
+
+def all_tool_names() -> tuple[str, ...]:
+    """全部已注册工具名：审批中间件的 interrupt_on 键要覆盖它，agent 才能临时扩名单。"""
+    return tuple(_TOOL_REGISTRY)
 
 
 def get_tool_spec(name: str) -> "ToolSpec | None":

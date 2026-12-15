@@ -9,8 +9,6 @@
 
 import asyncio
 
-import pytest
-
 from app.failover import Attempt, CircuitBreaker, Slot, default_classify, run_failover
 
 

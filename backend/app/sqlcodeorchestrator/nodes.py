@@ -46,7 +46,6 @@ from .state import (
     STATUS_INSUFFICIENT,
     STATUS_OK,
     STEP_CODE,
-    STEP_SQL,
     OrchestratorState,
     PlanStep,
     parse_plan,

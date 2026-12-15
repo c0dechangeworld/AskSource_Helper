@@ -5,7 +5,7 @@
  * 帧之间以空行分隔，所以必须处理「一帧被拆到两个 chunk」和「一个 chunk 含多帧」。
  */
 
-import { ApiError, ensureFreshToken, forceRefreshToken, getToken } from './auth'
+import { ApiError, ensureFreshToken, forceRefreshToken, getToken, request } from './auth'
 import { NETWORK_ERROR_MESSAGE } from '../constants/messages'
 
 export interface ChatMetaEvent {
@@ -84,11 +84,46 @@ export interface ChatUsageEvent {
 export interface ChatDoneEvent {
   type: 'done'
   session_id: number
+  /** 本轮 assistant 消息 id：前端记录 serverId，刷新/续跑时据此找回同一条气泡 */
+  message_id?: number | null
   content: string
 }
 export interface ChatErrorEvent {
   type: 'error'
   message: string
+}
+/** 审批卡上的一项待审工具调用 */
+export interface ChatInterruptAction {
+  name: string
+  args: Record<string, unknown>
+  description?: string
+  call_id: string
+  allowed_decisions: Array<'approve' | 'edit' | 'reject' | 'respond'>
+}
+/** 图暂停在一个需要人决定的工具调用上（SSE interrupt 事件与 GET /chat/interrupts 同构） */
+export interface ChatInterruptEvent {
+  type: 'interrupt'
+  interrupt_id: string
+  /** 这条 assistant 消息的 id：卡片挂回气泡、resume 定位气泡都用它；后端保证非空 */
+  message_id: number
+  thread_id: string
+  session_id: number
+  turn_id: number | null
+  mode: 'batched' | 'per_call'
+  action_requests: ChatInterruptAction[]
+  expires_at: string
+  /** 历史恢复接口返回 pending；流式 interrupt 事件也带同名字段，前端统一按它判断 */
+  status: string
+}
+export interface ChatInterruptResolvedEvent {
+  type: 'interrupt_resolved'
+  interrupt_id: string
+  decisions: Array<{ index: number; type: 'approve' | 'edit' | 'reject' | 'respond' }>
+}
+export interface HitlDecision {
+  type: 'approve' | 'edit' | 'reject' | 'respond'
+  edited_action?: { name: string; args: Record<string, unknown> }
+  message?: string
 }
 
 export type ChatEvent =
@@ -102,6 +137,13 @@ export type ChatEvent =
   | ChatUsageEvent
   | ChatDoneEvent
   | ChatErrorEvent
+  | ChatInterruptEvent
+  | ChatInterruptResolvedEvent
+
+export interface ChatResumePayload {
+  interrupt_id: string
+  decisions: HitlDecision[]
+}
 
 export interface ChatPayload {
   message: string
@@ -158,14 +200,12 @@ function parseFrame(frame: string): ChatEvent | null {
 }
 
 /**
- * 发起一次流式问答；onEvent 在每收到一个服务端事件时同步调用。
- * 正常结束（收到 done）后 resolve；鉴权失败 / 网络断开时抛 ApiError；主动取消抛 AbortError。
- *
- * /chat 需要读 ReadableStream，用不了 api/auth 的 request()，所以这里自己保证凭证是新的：
- * 发送前先 ensureFreshToken（到期前主动续期），真吃到 401 再刷新一次重发。
+ * 公共 SSE 流消费：POST url，手工解析事件帧。
+ * streamChat 与 resumeChat 共用，避免两份 SSE 解析各自演进。
  */
-export async function streamChat(
-  payload: ChatPayload,
+async function streamSSE(
+  url: string,
+  payload: unknown,
   onEvent: (event: ChatEvent) => void,
   signal?: AbortSignal,
 ): Promise<void> {
@@ -174,7 +214,7 @@ export async function streamChat(
   const send = async (): Promise<Response> => {
     const token = getToken()
     try {
-      return await fetch('/chat', {
+      return await fetch(url, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -247,4 +287,32 @@ export async function streamChat(
     }
     reader.releaseLock()
   }
+}
+
+/**
+ * 发起一次流式问答；onEvent 在每收到一个服务端事件时同步调用。
+ * 正常结束（收到 done）后 resolve；鉴权失败 / 网络断开时抛 ApiError；主动取消抛 AbortError。
+ */
+export async function streamChat(
+  payload: ChatPayload,
+  onEvent: (event: ChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return streamSSE('/chat', payload, onEvent, signal)
+}
+
+/** 处理一次审批并续跑同一 thread；事件流与 /chat 一致，前端复用同一套消费逻辑 */
+export async function resumeChat(
+  payload: ChatResumePayload,
+  onEvent: (event: ChatEvent) => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  return streamSSE('/chat/resume', payload, onEvent, signal)
+}
+
+/** 拉取会话内未处理（pending 且未过期）的审批，用于刷新/换标签页恢复审批卡 */
+export function listInterrupts(sessionId: number): Promise<ChatInterruptEvent[]> {
+  return request<ChatInterruptEvent[]>(`/chat/interrupts?session_id=${sessionId}`, {
+    withAuth: true,
+  })
 }

@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 MessageRole = Literal["user", "assistant", "system", "tools"]
 SessionStatus = Literal["active", "archived"]
@@ -56,6 +56,8 @@ class ToolCallOut(BaseModel):
     preview: str = ""
     duration_ms: int | None = None
     citations_json: list[dict[str, Any]] | None = None
+    status: str = "done"
+    decision: str = ""
 
 
 class TurnUsageOut(BaseModel):
@@ -86,6 +88,14 @@ class MessageOut(BaseModel):
     turn_id: int | None = None
     tool_calls: list[ToolCallOut] = Field(default_factory=list)
     turn_usage: TurnUsageOut | None = None
+    # 思考内容单行摘要；历史时间线据此展示不可展开的思考步
+    reasoning_text: str = ""
+
+    @field_validator("reasoning_text", mode="before")
+    @classmethod
+    def _coerce_none_reasoning_text(cls, v: Any) -> str:
+        # 老数据与未写思考摘要的行该列为 NULL，直接校验会报 string_type
+        return "" if v is None else v
 
 
 class ContextUsageOut(BaseModel):

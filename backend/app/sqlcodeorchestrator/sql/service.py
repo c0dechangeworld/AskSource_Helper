@@ -166,44 +166,6 @@ def _column_dict(column: ColumnProfile) -> dict[str, Any]:
     }
 
 
-async def _upsert_rows(
-    db: AsyncSession, rows: list[dict[str, Any]], database: str
-) -> tuple[int, int]:
-    """按 (database_name, table_name) upsert；返回 (新增, 更新)"""
-    existing = {
-        row.table_name: row
-        for row in (
-            await db.scalars(
-                select(TextToSqlTableDoc).where(TextToSqlTableDoc.database_name == database)
-            )
-        ).all()
-    }
-
-    created = updated = 0
-    for data in rows:
-        current = existing.get(data["table_name"])
-        if current is None:
-            db.add(TextToSqlTableDoc(**data))
-            created += 1
-            continue
-        for key, value in data.items():
-            setattr(current, key, value)
-        updated += 1
-
-    # 目标库里已删除的表：一并清掉，避免列表出现幽灵条目
-    stale = set(existing) - {data["table_name"] for data in rows}
-    if stale:
-        await db.execute(
-            delete(TextToSqlTableDoc).where(
-                TextToSqlTableDoc.database_name == database,
-                TextToSqlTableDoc.table_name.in_(stale),
-            )
-        )
-
-    await db.commit()
-    return created, updated
-
-
 async def _scan_database() -> tuple[list[TableProfile], dict[str, str]]:
     """真正扫目标库（最贵的一步）；顺带算出每张表的结构指纹。"""
     database = get_target_database()

@@ -57,7 +57,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mappin
 from datetime import datetime
 from typing import Any
 
-from langchain_core.messages import AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
+from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -338,6 +339,8 @@ class ModelAgent:
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         tools: Sequence[Any] | None = None,
         langfuse_handler: Any = None,
+        checkpointer: Any = None,
+        hitl: Any = None,
     ) -> None:
         self.platform = platform
         self.model_name = model
@@ -346,6 +349,9 @@ class ModelAgent:
         self.api_key = api_key
         self.base_url = base_url
         self.system_prompt = system_prompt
+        # 进程级 checkpoint saver 与审批中间件；未启用 HITL 时均为 None（不挂）
+        self.checkpointer = checkpointer
+        self.hitl = hitl
         # 观测用的 LangChain callback；None = 未启用（默认），整个流式路径零开销。
         # 由 build() 传同一份实例进来，不在每个 ModelAgent 里各建一个。
         self.langfuse_handler = langfuse_handler
@@ -455,13 +461,18 @@ class ModelAgent:
             """空实现：仅保留 middleware 挂载点，方便 debug 时在此打断点。"""
             return await handler(request)
 
+        middleware: list[Any] = [select_thinking, dump_llm_messages]
+        if getattr(self, "hitl", None) is not None:
+            middleware.append(self.hitl)
         return create_agent(
             model=self.chat_model,
             tools=self.tools,
-            middleware=[select_thinking, dump_llm_messages],
+            middleware=middleware,
             # 类型必须是 ContextT（typ. TypedDict），传 `dict` 会让重载解析不到、
             # 中间件里的 request.runtime.context 退化成 Any。
             context_schema=ChatRuntimeContext,
+            # None 时 langgraph 用默认（无持久化）；挂了 saver 后调用必须带 thread_id
+            checkpointer=getattr(self, "checkpointer", None),
         )
 
     def effective_thinking(self, thinking: bool | None) -> bool:
@@ -489,11 +500,16 @@ class ModelAgent:
         self,
         history: Sequence[Any],
         *,
-        system_prompt: str | None = None,
+        resume: Mapping[str, Any] | None = None,
+        thread_id: str = "",
         thinking: bool = False,
         tool_names: Sequence[str] | None = None,
+        hitl_tools: Sequence[str] | None = None,
+        system_prompt: str | None = None,
         session_id: int | None = None,
         user_id: int | None = None,
+        initial_tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        initial_segment_id: int = 0,
     ) -> AsyncIterator[dict[str, Any]]:
         """只发起一次 astream_events(v2)，把图事件逐个翻译成协议事件：
         产出 segment_start* / token* / reasoning* / tool_start* / tool_end* / citations*。
@@ -549,23 +565,46 @@ class ModelAgent:
         # 据父链给 parent_call_id（active_tools：工具 run_id -> 配对键），前端据此缩进。
         staged: dict[str, deque[dict[str, Any]]] = defaultdict(deque)
         active_tools: dict[str, str] = {}
-        segment_id = 0
+        segment_id = initial_segment_id
+        if getattr(self, "checkpointer", None) is not None and not thread_id:
+            raise ValueError("挂载 checkpointer 后必须传 thread_id")
+
+        # 续跑预置：Command(resume=...) 从 after_model 恢复，不会重发中断前那次模型的
+        # on_chat_model_end，事件流直接从 on_tool_start 开始。调用方把本次要执行的调用
+        # （批准的 gated 调用 + 未 gated 的并行调用）传进来，on_tool_start 才能取回真实
+        # call_id 与（编辑后的）入参，on_tool_end 才能按 call_id 取回 started_at 算耗时。
+        for call in initial_tool_calls or ():
+            name = str(call.get("name") or "")
+            call_id = str(call.get("call_id") or "")
+            key = call_id or name
+            if not key:
+                continue
+            announced.add(key)
+            pending[key] = {"started_at": time.perf_counter(), "name": name, "call_id": call_id}
+            staged[name].append({"call_id": call_id, "key": key, "input": call.get("args") or {}})
+
         # 系统提示与本轮请求必须逐字节稳定：前缀缓存比对的是从第一个 token 起的最长公共前缀，
         # 任何按天变化的字样（如当天日期）都不能拼进来，否则第二天接着昨天的会话聊，
         # 历史全落在不同位置上、缓存整段失效。当前日期只由 current_datetime 工具提供。
-        prompt = self.system_prompt if system_prompt is None else system_prompt
-        head_parts = [prompt] if prompt else []
-        turns: list[Any] = []
-        for message in history:
-            if isinstance(message, SystemMessage):
-                content = str(message.content or "").strip()
-                if content.startswith("<message_summary>"):
-                    head_parts.append(content)
-                continue
-            turns.append(message)
-        turns = _trim_history(turns, getattr(self, "context_size", 200000))
-        head = [SystemMessage(content=join_blocks(*head_parts))] if head_parts else []
-        messages = [*head, *turns]
+        # 续跑不重传 messages（状态在 checkpoint 里），也不重新注入系统提示。
+        graph_input: Any
+        if resume is None:
+            prompt = self.system_prompt if system_prompt is None else system_prompt
+            head_parts = [prompt] if prompt else []
+            turns: list[Any] = []
+            for message in history:
+                if isinstance(message, SystemMessage):
+                    content = str(message.content or "").strip()
+                    if content.startswith("<message_summary>"):
+                        head_parts.append(content)
+                    continue
+                turns.append(message)
+            turns = _trim_history(turns, getattr(self, "context_size", 200000))
+            head = [SystemMessage(content=join_blocks(*head_parts))] if head_parts else []
+            messages = [*head, *turns]
+            graph_input = {"messages": messages}
+        else:
+            graph_input = Command(resume=resume)
         # callback 走 config 而不是 create_agent：config 在调用期合并，既能覆盖全部
         # 模型调用（含中间件换模型后的深度态那份），又不影响图本身的复用。
         use_thinking = self.effective_thinking(thinking)
@@ -583,12 +622,15 @@ class ModelAgent:
             "context": {
                 "thinking": use_thinking,
                 "tool_names": list(tool_names) if tool_names is not None else None,
+                "hitl_tools": list(hitl_tools) if hitl_tools is not None else None,
                 CODE_MODEL_CONTEXT_KEY: code_model,
                 CODE_SESSION_CONTEXT_KEY: str(session_id) if session_id is not None else "",
             },
         }
         # getattr 兜底：测试会用 __new__ 绕过构造直接拼实例，那里没有这个属性
         config: dict[str, Any] = {"recursion_limit": AGENT_RECURSION_LIMIT}
+        if thread_id:
+            config["configurable"] = {"thread_id": thread_id}
         langfuse_handler = getattr(self, "langfuse_handler", None)
         if langfuse_handler is not None:
             config["callbacks"] = [langfuse_handler]
@@ -602,7 +644,7 @@ class ModelAgent:
                 metadata["langfuse_user_id"] = str(user_id)
             config["metadata"] = metadata
         astream_kwargs["config"] = config
-        async for ev in self.agent.astream_events({"messages": messages}, **astream_kwargs):
+        async for ev in self.agent.astream_events(graph_input, **astream_kwargs):
             kind = ev["event"]
 
             if kind == "on_tool_start":
@@ -716,6 +758,81 @@ class ModelAgent:
     # 兼容既有调用方与测试；实现以 astream 为准
     stream = astream
 
+    async def pending_interrupts(self, thread_id: str) -> list[dict[str, Any]]:
+        """取本 thread 上未处理的中断（权威来源：状态快照，不是事件流）。
+
+        返回的 gated_calls 把 action_requests 与最后一条 AIMessage 的 tool_calls 按
+        工具名/顺序配对，补上 action 里没有的 call_id，供落库与前端展示；
+        all_calls 是最后一条 AIMessage 的全部 tool_calls（含未 gated 的并行调用），
+        resume 时用来预置 initial_tool_calls——未 gated 的调用也会在续跑时执行。
+        """
+        if getattr(self, "checkpointer", None) is None or not thread_id:
+            return []
+        cfg = {"configurable": {"thread_id": thread_id}}
+        snap = await self.agent.aget_state(cfg)
+        if not snap.interrupts:
+            return []
+        messages = snap.values.get("messages", []) if snap.values else []
+        last_ai = next(
+            (
+                m
+                for m in reversed(messages)
+                if isinstance(m, AIMessage) and getattr(m, "tool_calls", None)
+            ),
+            None,
+        )
+        calls = [
+            {"name": c["name"], "call_id": c.get("id", ""), "args": c.get("args", {})}
+            for c in (last_ai.tool_calls if last_ai else [])
+        ]
+        out: list[dict[str, Any]] = []
+        for item in snap.interrupts:
+            value = item.value if isinstance(item.value, Mapping) else {}
+            actions = value.get("action_requests", []) if isinstance(value, Mapping) else []
+            used: set[int] = set()
+            gated: list[dict[str, Any]] = []
+            for action in actions:
+                for i, call in enumerate(calls):
+                    if i in used:
+                        continue
+                    if call["name"] == action.get("name"):
+                        used.add(i)
+                        gated.append(call)
+                        break
+                else:
+                    gated.append(
+                        {
+                            "name": action.get("name", ""),
+                            "call_id": "",
+                            "args": action.get("args", {}),
+                        }
+                    )
+            out.append(
+                {
+                    "id": item.id,
+                    "value": item.value,
+                    "next": snap.next,
+                    "gated_calls": gated,
+                    "all_calls": calls,
+                }
+            )
+        return out
+
+    async def forget_thread(self, thread_id: str) -> bool:
+        """一轮结束后清理 checkpoint：thread 按轮建，留着只会长胖。
+
+        返回是否已确认删除成功：删除失败返回 False，调用方不能标记 thread_deleted_at，
+        留给清扫任务下一轮重试；无 saver/无 thread 时视为成功（没有需要删的东西）。
+        """
+        if getattr(self, "checkpointer", None) is None or not thread_id:
+            return True
+        try:
+            await self.checkpointer.adelete_thread(thread_id)
+            return True
+        except Exception:
+            logger.warning("删除 checkpoint thread 失败：%s", thread_id, exc_info=True)
+            return False
+
 
 class ChatManager:
     """模型池：启动预热全部模型 agent，管理员改配置后重建，请求只做挑选"""
@@ -724,6 +841,27 @@ class ChatManager:
     # 冷路径建池互斥：按当前事件循环持有（_build_lock），reset() 一并丢弃
     _lock: "asyncio.Lock | None" = None
     _lock_loop: "asyncio.AbstractEventLoop | None" = None
+    # 进程级 checkpoint saver 与整池共用的审批中间件；lifespan 注入，reset 清空
+    _checkpointer: Any = None
+    _hitl: Any = None
+
+    @classmethod
+    def set_runtime(cls, checkpointer: Any, hitl: Any) -> None:
+        """由 lifespan 注入：saver 是异步资源，只能在事件循环里建。"""
+        cls._checkpointer, cls._hitl = checkpointer, hitl
+
+    @classmethod
+    async def forget_thread(cls, thread_id: str) -> bool:
+        """按 thread_id 删除 checkpoint；无 saver/空 thread 视为成功，失败记日志返回 False。"""
+        saver = cls._checkpointer
+        if saver is None or not thread_id:
+            return True
+        try:
+            await saver.adelete_thread(thread_id)
+            return True
+        except Exception:
+            logger.warning("删除 checkpoint thread 失败：%s", thread_id, exc_info=True)
+            return False
 
     def __init__(
         self,
@@ -808,6 +946,8 @@ class ChatManager:
                     base_url=row.base_url,
                     tools=tools,
                     langfuse_handler=langfuse_handler,
+                    checkpointer=cls._checkpointer,
+                    hitl=cls._hitl,
                 )
             except Exception as exc:  # 单个模型失败不该拖垮整池
                 errors.append(f"{platform}/{model}：{exc.__class__.__name__}: {exc}")
@@ -874,6 +1014,8 @@ class ChatManager:
         cls._instance = None
         cls._lock = None
         cls._lock_loop = None
+        cls._checkpointer = None
+        cls._hitl = None
 
     # ---------------- 挑选实例 ----------------
 

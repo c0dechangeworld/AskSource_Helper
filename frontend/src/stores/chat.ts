@@ -6,7 +6,16 @@
  */
 
 import { computed, ref } from 'vue'
-import { streamChat, type ChatCitation, type ChatEvent, type ChatPayload } from '../api/chat'
+import {
+  listInterrupts,
+  resumeChat,
+  streamChat,
+  type ChatCitation,
+  type ChatEvent,
+  type ChatInterruptEvent,
+  type ChatPayload,
+  type HitlDecision,
+} from '../api/chat'
 import { listSessionMessages } from '../api/session'
 
 /** 一次工具调用（协议 v2 按 call_id 跟踪）：并行同名调用各自一条 */
@@ -18,17 +27,32 @@ export interface ToolCall {
   state: 'running' | 'done'
   /** 该次工具调用产生的引用（网页搜索完成后可据此展示站点图标与标题） */
   citations: ChatCitation[]
+  /** 工具结果的展示摘要（后端已截断），时间线展开区显示 */
+  preview: string
+  /** done / rejected / error；历史工具行据此显示「已拒绝」而不是「完成」 */
+  status: string
+  /** '' / approve / edit / reject / respond */
+  decision: string
 }
 
-/** 分析过程时间线上的一步：思考段与工具调用按到达顺序排列 */
+/** 分析过程时间线上的一步：思考段、工具调用与待确认审批按到达顺序排列 */
 export type AnalysisStep =
-  | { kind: 'thought'; text: string }
+  /** 实时流里的思考可折叠展开；历史恢复的思考只有单行摘要，expandable=false 不可展开 */
+  | { kind: 'thought'; text: string; expandable?: boolean }
   /** key 与 ToolCall 的配对键一致（call_id，缺 id 时为工具名），渲染时回查最新状态 */
   | { kind: 'tool'; key: string; name: string; parent: string }
+  /** 需要人工确认的审批入口：具体条目取气泡上的 interrupt.action_requests */
+  | { kind: 'approval' }
 
 export interface ChatMessage {
   role: 'user' | 'assistant'
   content: string
+  /** 服务端消息 id：暂停/续跑按它找到同一条气泡；本地新建时为 null */
+  serverId: number | null
+  /** 本轮待处理的审批；null 表示没有暂停 */
+  interrupt: ChatInterruptEvent | null
+  /** 审批结果（气泡头部展示「已批准 / 已拒绝」） */
+  interruptDecision: '' | 'approve' | 'edit' | 'reject'
   /** 本轮的工具调用（按出现顺序，以 call_id 去重）：徽标据此逐个渲染 */
   toolCalls: ToolCall[]
   /** 分析过程时间线（思考 + 工具，按到达顺序）；历史会话只重建工具步 */
@@ -39,7 +63,7 @@ export interface ChatMessage {
   streaming: boolean
   /** 本轮失败原因（含后端 error 事件与 fetch / 解析异常） */
   error: string
-  /** 深度思考过程（仅本轮流式期间展示；后端不落库，重进会话为空） */
+  /** 深度思考过程：实时流式展示完整内容；历史会话只有入库的单行摘要且不可展开 */
   reasoning: string
   /** 本轮实际生效的档位（由 meta 事件回填），等待提示据此措辞 */
   thinking: boolean
@@ -107,6 +131,9 @@ function newMessage(
   return {
     role,
     content,
+    serverId: null,
+    interrupt: null,
+    interruptDecision: '',
     toolCalls: [],
     steps: [],
     citations: [],
@@ -171,6 +198,9 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
           input: event.input,
           state: 'running',
           citations: [],
+          preview: '',
+          status: 'done',
+          decision: '',
         })
         bubble.steps.push({
           kind: 'tool',
@@ -187,14 +217,19 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
       const call =
         bubble.toolCalls.find((c) => (event.call_id ? c.callId === event.call_id : false)) ??
         [...bubble.toolCalls].reverse().find((c) => c.name === event.tool && c.state === 'running')
-      if (call) call.state = 'done'
-      else {
+      if (call) {
+        call.state = 'done'
+        call.preview = event.preview || ''
+      } else {
         bubble.toolCalls.push({
           callId: event.call_id,
           name: event.tool,
           input: {},
           state: 'done',
           citations: [],
+          preview: event.preview || '',
+          status: 'done',
+          decision: '',
         })
         bubble.steps.push({
           kind: 'tool',
@@ -219,10 +254,32 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
       if (call) call.citations.sort((a, b) => a.index - b.index)
       break
     case 'done':
-      // 正常情况下增量已拼好；done 兜底（例如增量丢失但整段返回）
+      if (event.message_id) bubble.serverId = event.message_id
+      // 正常情况下增量已拼好；done 兜底（例如增量丢失但整段返回）。
+      // 不能 +=：续跑的 token 事件已经把正文追加过，done.content 是同一份，追加会翻倍。
       if (!bubble.content) bubble.content = event.content
       bubble.streaming = false
       break
+    case 'interrupt':
+      bubble.serverId = event.message_id
+      bubble.interrupt = { ...event }
+      // 二次中断时清掉上一次审批结果；时间线里旧审批步被新审批步替换
+      bubble.interruptDecision = ''
+      bubble.steps = bubble.steps.filter((s) => s.kind !== 'approval')
+      bubble.steps.push({ kind: 'approval' })
+      bubble.streaming = false
+      break
+    case 'interrupt_resolved': {
+      // 保留 interrupt 让审批卡原地翻成只读结果态（「已批准 / 已拒绝」）；
+      // 若后端随后二次中断，interrupt 事件会替换它并清空 decision。
+      const types = event.decisions.map((d) => d.type)
+      bubble.interruptDecision = types.includes('reject')
+        ? 'reject'
+        : types.includes('edit')
+          ? 'edit'
+          : 'approve'
+      break
+    }
     case 'error':
       bubble.error = event.message
       bubble.streaming = false
@@ -264,6 +321,33 @@ async function send(text: string, options: Options = {}): Promise<void> {
   }
 }
 
+/** 处理审批并续跑：不 push 新气泡，按 message_id 找到原气泡合并续跑事件 */
+async function resume(target: ChatInterruptEvent, decisions: HitlDecision[]): Promise<void> {
+  if (busy.value) return
+  if (target.message_id == null) return
+  const bubble = messages.value.find((m) => m.serverId !== null && m.serverId === target.message_id)
+  if (!bubble) return
+  busy.value = true
+  bubble.streaming = true
+  bubble.error = ''
+  bubble.interruptDecision = ''
+  controller = new AbortController()
+  try {
+    await resumeChat(
+      { interrupt_id: target.interrupt_id, decisions },
+      (event) => applyEvent(event, bubble),
+      controller.signal,
+    )
+  } catch (e) {
+    bubble.error = e instanceof Error ? e.message : '审批失败'
+  } finally {
+    bubble.streaming = false
+    if (bubble.startedAtMs) bubble.elapsedMs = Date.now() - bubble.startedAtMs
+    busy.value = false
+    controller = null
+  }
+}
+
 /** 中止当前流式请求（已生成的文本保留） */
 function stop() {
   controller?.abort()
@@ -276,11 +360,24 @@ async function loadSession(
 ): Promise<void> {
   stop() // 若上一条流还在跑先断掉，避免旧增量写进恢复后的气泡
   const rows = await listSessionMessages(id)
+  let pendingInterrupts: ChatInterruptEvent[] = []
+  try {
+    pendingInterrupts = await listInterrupts(id)
+  } catch {
+    pendingInterrupts = []
+  }
   messages.value = rows
     .filter((r) => r.role === 'user' || r.role === 'assistant')
     .map((r) => {
       const msg = newMessage(r.role as 'user' | 'assistant', r.content, r.created_at)
+      msg.serverId = r.id
       if (r.role === 'assistant') {
+        // 历史思考只有单行摘要（后端不落完整推理），放在工具步之前且不可展开
+        const reasoning = (r.reasoning_text ?? '').trim()
+        if (reasoning) {
+          msg.reasoning = reasoning
+          msg.steps.push({ kind: 'thought', text: reasoning, expandable: false })
+        }
         // 历史会话的工具调用与引用都来自 chat_tool_calls；按 [n] 去重，与实时流一致
         const seen = new Set<number>()
         for (const tc of r.tool_calls ?? []) {
@@ -299,6 +396,9 @@ async function loadSession(
             input: (tc.input_json as Record<string, unknown>) ?? {},
             state: 'done',
             citations: callCitations.sort((a, b) => a.index - b.index),
+            preview: (tc.preview || tc.result_text || '').trim(),
+            status: tc.status ?? 'done',
+            decision: tc.decision ?? '',
           })
           msg.steps.push({
             kind: 'tool',
@@ -322,6 +422,15 @@ async function loadSession(
       }
       return msg
     })
+  // 恢复 pending 审批卡：按 message_id 挂回同一条气泡（一轮只有一条 assistant 行）
+  for (const it of pendingInterrupts) {
+    if (it.status !== 'pending') continue
+    const bubble = messages.value.find((m) => m.serverId !== null && m.serverId === it.message_id)
+    if (bubble) {
+      bubble.interrupt = it
+      bubble.steps.push({ kind: 'approval' })
+    }
+  }
   sessionId.value = id
   modelLabel.value = meta?.platform
     ? `${meta.platform} / ${meta.model}${meta.thinking ? ' · 深度' : ''}`
@@ -351,6 +460,7 @@ export function useChat() {
     startedAt,
     hasConversation,
     send,
+    resume,
     stop,
     reset,
     loadSession,

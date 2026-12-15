@@ -36,7 +36,7 @@ class _StubAgent:
         return {"platform": self.platform, "model": self.model_name, "thinking": False}
 
     async def stream(
-        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None
+        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None, **_kw
     ):
         yield {"type": "segment_start", "segment_id": 1}
         yield {"type": "token", "text": "前半段"}
@@ -47,12 +47,15 @@ class _StubAgent:
     # service 现在调 astream，替身沿用 stream 实现即可
     astream = stream
 
+    async def pending_interrupts(self, thread_id):
+        return []
+
 
 class _QuickAgent(_StubAgent):
     """正常收尾：吐完就结束，用来验证 done 事件与「只落一次库」"""
 
     async def stream(
-        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None
+        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None, **_kw
     ):
         yield {"type": "segment_start", "segment_id": 1}
         yield {"type": "token", "text": "完整"}
@@ -66,9 +69,16 @@ def recorded(monkeypatch):
     """把数据库会话与落库函数换成内存实现，记录 role/content/tool_calls/turn_id"""
     saved: list[tuple[str, str, list[dict] | None, int | None]] = []
 
+    class _DummyDb:
+        async def commit(self):
+            return None
+
+        async def flush(self):
+            return None
+
     class _SessionCtx:
         async def __aenter__(self):
-            return None
+            return _DummyDb()
 
         async def __aexit__(self, *_exc):
             return False
@@ -158,7 +168,7 @@ class _ToolAgent(_StubAgent):
     """一次工具调用后再来一轮模型：验证工具调用字段落库"""
 
     async def stream(
-        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None
+        self, history, *, system_prompt=None, thinking=False, session_id=None, user_id=None, **_kw
     ):
         yield {"type": "segment_start", "segment_id": 1}
         yield {"type": "token", "text": "先查一下"}

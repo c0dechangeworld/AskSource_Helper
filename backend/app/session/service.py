@@ -136,6 +136,8 @@ async def append_message(
     tokens: int = 0,
     platform: str = "",
     model: str = "",
+    reasoning_text: str = "",
+    commit: bool = True,
 ) -> ChatMessage | None:
     """往会话追加一条消息及其工具调用，并同步维护计数 / 标题 / 活跃时间。
 
@@ -162,6 +164,7 @@ async def append_message(
         turn_id=turn_id,
         tool_name=tool_name,
         tokens=tokens,
+        reasoning_text=reasoning_text,
     )
     db.add(message)
     await db.flush()  # 先拿到 message.id，工具行才能带上外键
@@ -182,6 +185,8 @@ async def append_message(
                 preview=call.get("preview") or "",
                 duration_ms=call.get("duration_ms"),
                 citations_json=call.get("citations") or [],
+                status=call.get("status") or "done",
+                decision=call.get("decision") or "",
             )
         )
 
@@ -191,8 +196,13 @@ async def append_message(
     session.message_count = (session.message_count or 0) + 1
     # 上一行产生了 UPDATE，触发 updated_at 的 onupdate，会话列表按最近对话排序
 
-    await db.commit()
-    await db.refresh(message)
+    if commit:
+        await db.commit()
+        await db.refresh(message)
+    else:
+        # 调用方自行提交（暂停分支：assistant 行与 chat_interrupts 同一事务）；
+        # flush 已拿到 message.id，供写 assistant_message_id 使用
+        await db.flush()
     return message
 
 
@@ -253,6 +263,119 @@ async def load_tool_calls(
     return list(rows.all())
 
 
+async def get_message(db: AsyncSession, message_id: int) -> ChatMessage | None:
+    """按 id 取消息行"""
+    return await db.get(ChatMessage, message_id)
+
+
+async def update_message_content(
+    db: AsyncSession,
+    message_id: int,
+    content: str,
+    *,
+    reasoning_text: str | None = None,
+    commit: bool = True,
+) -> ChatMessage | None:
+    """续跑写回：更新同一条 assistant 行的正文，不新增第二条消息。
+
+    reasoning_text 非 None 时一并更新思考单行摘要；None 表示保持原值不动。
+    """
+    message = await db.get(ChatMessage, message_id)
+    if message is None:
+        return None
+    message.content = content.strip()
+    if reasoning_text is not None:
+        message.reasoning_text = reasoning_text
+    if commit:
+        await db.commit()
+        await db.refresh(message)
+    else:
+        await db.flush()
+    return message
+
+
+async def append_tool_calls(
+    db: AsyncSession,
+    message_id: int,
+    tool_calls: list[dict[str, Any]],
+    *,
+    commit: bool = True,
+) -> int:
+    """把续跑产生的工具行挂到同一条 assistant 消息上。
+
+    seq 从该消息已有最大值继续（load_tool_calls 按 seq, id 排序，从头计数会插到旧行前面）；
+    segment_id 逐行取调用方写入的值（预置工具行属于暂停段，新模型段触发的属于新段号）。
+    返回写入的行数。
+    """
+    if not tool_calls:
+        return 0
+    message = await db.get(ChatMessage, message_id)
+    if message is None:
+        return 0
+    if message.turn_id is not None:
+        seq_scope = ChatToolCall.turn_id == message.turn_id
+    else:
+        seq_scope = ChatToolCall.message_id == message_id
+    max_seq = await db.scalar(
+        select(func.coalesce(func.max(ChatToolCall.seq), 0)).where(seq_scope)
+    )
+    next_seq = int(max_seq or 0)
+    for call in tool_calls:
+        next_seq += 1
+        db.add(
+            ChatToolCall(
+                session_id=message.session_id,
+                message_id=message.id,
+                turn_id=message.turn_id,
+                seq=next_seq,
+                segment_id=call.get("segment_id"),
+                tool_name=call.get("tool_name", ""),
+                call_id=call.get("call_id", ""),
+                parent_call_id=call.get("parent_call_id", ""),
+                input_json=call.get("input") or {},
+                result_text=call.get("result") or "",
+                preview=call.get("preview") or "",
+                duration_ms=call.get("duration_ms"),
+                citations_json=call.get("citations") or [],
+                status=call.get("status") or "done",
+                decision=call.get("decision") or "",
+            )
+        )
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
+    return len(tool_calls)
+
+
+async def load_turn_user_message(
+    db: AsyncSession, session_id: int, turn_id: int | None
+) -> ChatMessage | None:
+    """取本轮 user 消息（续跑收尾拼记忆文本用）"""
+    if turn_id is None:
+        return None
+    return await db.scalar(
+        select(ChatMessage)
+        .where(
+            ChatMessage.session_id == session_id,
+            ChatMessage.turn_id == turn_id,
+            ChatMessage.role == "user",
+        )
+        .order_by(ChatMessage.id.asc())
+        .limit(1)
+    )
+
+
+async def last_turn_id(db: AsyncSession, session_id: int) -> int | None:
+    """会话最近一轮的 turn_id（重新生成前定位要清理的 thread）"""
+    return await db.scalar(
+        select(ChatTurn.id)
+        .where(ChatTurn.session_id == session_id)
+        .order_by(ChatTurn.id.desc())
+        .limit(1)
+    )
+
+
 async def load_turn_usages(db: AsyncSession, turn_ids: list[int]) -> dict[int, ChatTurn]:
     """按 id 批量取 turn，供消息接口把 usage 挂到对应助手消息上。"""
     if not turn_ids:
@@ -268,11 +391,15 @@ async def record_turn_usage(
     usage_events: list[dict],
     platform: str = "",
     model: str = "",
+    accumulate: bool = False,
+    commit: bool = True,
 ) -> None:
     """把一轮里多次模型调用的 usage 汇总写到 chat_turns。
 
     usage_events 是 ChatManager 产出的 usage 事件列表（每段一次调用）。
     累加值用于计费口径；last_* 取最后一段，表示本轮结束时的上下文快照。
+    accumulate=True（HITL 续跑）：本次是同一轮的后一段，总量在既有值上累加，
+    model_calls 加上本次段数，last_* 与 details 取本次最后一段。
     """
     if turn_id is None or not usage_events:
         return
@@ -285,14 +412,21 @@ async def record_turn_usage(
         return
     total_input = sum(e["input_tokens"] for e in valid)
     total_output = sum(e.get("output_tokens") or 0 for e in valid)
+    total_tokens = sum(e.get("total_tokens") or 0 for e in valid)
     last = valid[-1]
 
-    turn.input_tokens = total_input
-    turn.output_tokens = total_output
-    turn.total_tokens = sum(e.get("total_tokens") or 0 for e in valid)
+    if accumulate:
+        turn.input_tokens = (turn.input_tokens or 0) + total_input
+        turn.output_tokens = (turn.output_tokens or 0) + total_output
+        turn.total_tokens = (turn.total_tokens or 0) + total_tokens
+        turn.model_calls = (turn.model_calls or 0) + len(valid)
+    else:
+        turn.input_tokens = total_input
+        turn.output_tokens = total_output
+        turn.total_tokens = total_tokens
+        turn.model_calls = len(valid)
     turn.last_input_tokens = last["input_tokens"]
     turn.last_output_tokens = last.get("output_tokens") or 0
-    turn.model_calls = len(valid)
     if platform:
         turn.platform = platform
     if model:
@@ -303,7 +437,10 @@ async def record_turn_usage(
     if "output_token_details" in last:
         turn.output_token_details = last["output_token_details"]
 
-    await db.commit()
+    if commit:
+        await db.commit()
+    else:
+        await db.flush()
 
 
 async def load_latest_usage_turn(

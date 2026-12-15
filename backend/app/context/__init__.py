@@ -9,7 +9,7 @@ from .assembler import build_skills_snapshot
 from .generator import generate_context_content
 from .history import load_history, load_history_with_tools, wrap_history
 from .history_compactor import compact_history
-from .models import AgentContextBinding, AgentContextDoc, AgentMemory, UserContextDoc
+from .models import AgentContextBinding, AgentContextDoc, UserContextDoc
 from .schemas import (
     AgentContextBindingCreate,
     AgentContextBindingOut,

@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 MemoryType = Literal["preference", "fact", "event"]
 MemorySource = Literal["tool", "extractor", "manual"]
@@ -24,23 +24,6 @@ class MemoryUpdate(BaseModel):
     importance: float | None = Field(default=None, ge=0, le=1)
     enabled: bool | None = None
     ttl: datetime | None = None
-
-
-class MemoryOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    agent_id: int
-    user_id: int
-    type: str
-    content: str
-    importance: float
-    source: str
-    turn_id: int | None
-    enabled: bool
-    ttl: datetime | None
-    created_at: datetime
-    updated_at: datetime
 
 
 class MemorySearchHit(BaseModel):

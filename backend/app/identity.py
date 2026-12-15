@@ -60,11 +60,6 @@ class IdentityUnavailable(Exception):
 _identity_cache: dict[str, tuple[CurrentUser, float]] = {}
 
 
-def clear_identity_cache() -> None:
-    """清空内省缓存（测试与管理操作使用，例如强制让禁号立即生效）"""
-    _identity_cache.clear()
-
-
 def _cache_get(token: str) -> CurrentUser | None:
     entry = _identity_cache.get(token)
     if entry is None:

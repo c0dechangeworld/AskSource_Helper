@@ -9,55 +9,6 @@
 import { ApiError, ensureFreshToken, forceRefreshToken, getToken, request } from './auth'
 import { NETWORK_ERROR_MESSAGE } from '../constants/messages'
 
-/** 单表画像里的一个字段（与后端 schemas.ColumnProfile 对齐） */
-export interface ColumnProfile {
-  name: string
-  data_type: string
-  comment: string
-  nullable: boolean
-  default: string | null
-  key: string
-  extra: string
-  is_primary: boolean
-  is_foreign: boolean
-  enum_values: Record<string, number>
-  enum_hint: string
-  sample_values: string[]
-}
-
-/** 关联线索：真实外键或推断出的隐式关联 */
-export interface RelationProfile {
-  column: string
-  target_table: string
-  target_column: string
-  kind: 'foreign_key' | 'inferred'
-  confidence: number
-  evidence: string
-}
-
-export interface SampleRow {
-  values: Record<string, string>
-}
-
-export interface TableProfile {
-  table: string
-  comment: string
-  summary: string
-  row_count: number
-  time_range: string
-  primary_key: string[]
-  columns: ColumnProfile[]
-  relations: RelationProfile[]
-  samples: SampleRow[]
-}
-
-export interface DatabaseProfile {
-  database: string
-  generated_at: string
-  table_count: number
-  tables: TableProfile[]
-}
-
 /** GET /texttosql/tables 的轻量列表项（后端直接拼的 dict） */
 export interface TableBrief {
   table: string
@@ -149,24 +100,9 @@ export function listTables(): Promise<TableBrief[]> {
   return textToSqlRequest<TableBrief[]>('/texttosql/tables')
 }
 
-/** 单表完整画像 */
-export function getTable(table: string): Promise<TableProfile> {
-  return textToSqlRequest<TableProfile>(`/texttosql/tables/${encodeURIComponent(table)}`)
-}
-
 /** 单表 Markdown 文档原文 */
 export function getTableMarkdown(table: string): Promise<string> {
   return textToSqlText(`/texttosql/tables/${encodeURIComponent(table)}/markdown`)
-}
-
-/** 整库画像（数据量大，页面只在导出/概览时拉） */
-export function getProfile(): Promise<DatabaseProfile> {
-  return textToSqlRequest<DatabaseProfile>('/texttosql/profile')
-}
-
-/** 整库 Markdown 文档原文 */
-export function getMarkdown(): Promise<string> {
-  return textToSqlText('/texttosql/markdown')
 }
 
 /** 单表字段级变化：重建时后端按结构指纹算出来的增删改 */
@@ -240,17 +176,6 @@ export interface RefreshResult {
 /** 增量重建描述并把变动表同步进 Milvus（仅管理员，普通用户 403） */
 export function refreshProfile(): Promise<RefreshResult> {
   return request<RefreshResult>('/texttosql/refresh', { method: 'POST', withAuth: true })
-}
-
-/** POST /texttosql/vector-index：不扫库，把已有画像全量重灌向量库（仅管理员） */
-export function rebuildVectorIndex(): Promise<{
-  database: string
-  table_count: number
-  vector: VectorSyncResult
-  /** 两级各自失败时的错误摘要；空串表示都成功 */
-  vector_error?: string
-}> {
-  return request('/texttosql/vector-index', { method: 'POST', withAuth: true })
 }
 
 /** 判官失败告警（仅管理员）：字段类别没判成时在这里留痕 */

@@ -1,6 +1,7 @@
 """Agent 管理接口的 Pydantic 请求 / 响应模型"""
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -20,6 +21,10 @@ class AgentCreate(BaseModel):
         default=None,
         description="工具白名单；null=全部工具，[]=禁用所有工具",
     )
+    hitl: dict[str, Any] | None = Field(
+        default=None,
+        description="HITL 策略；null=注册表默认，{}=关闭审批，{tools:[...], ttl_seconds: N}=覆盖",
+    )
     system_prompt: str = Field(default="", max_length=20000)
 
 
@@ -32,6 +37,7 @@ class AgentUpdate(BaseModel):
     model: str | None = Field(default=None, max_length=128)
     thinking: bool | None = None
     tool_names: list[str] | None = Field(default=None, description="null=全部工具，[]=禁用所有工具")
+    hitl: dict[str, Any] | None = Field(default=None, description="null=注册表默认，{}=关闭审批")
     active_prompt_version: int | None = Field(default=None, ge=1)
     is_active: bool | None = None
 
@@ -49,6 +55,7 @@ class AgentOut(BaseModel):
     model: str
     thinking: bool
     tool_names: list[str] | None
+    hitl: dict[str, Any] | None = None
     active_prompt_version: int
     is_active: bool
     created_at: datetime

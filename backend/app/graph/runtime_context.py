@@ -20,5 +20,6 @@ class ChatRuntimeContext(TypedDict, total=False):
 
     thinking: bool
     tool_names: list[str] | None
+    hitl_tools: list[str] | None
     code_model: Any
     code_session_id: str

@@ -99,6 +99,12 @@ THINKING: dict[str, dict[str, dict[str, Any]]] = {
         "on": {"extra_body": {"enable_thinking": True}, "streaming": True},
         "off": {"extra_body": {"enable_thinking": False}},
     },
+    # 自建/中转端点（custom）：带 tools 时网关只有显式 reasoning_effort 才回 reasoning_content，
+    # enable_thinking / thinking 字段会被忽略；none 显式关闭快速档的思考帧。
+    "custom": {
+        "on": {"reasoning_effort": "high"},
+        "off": {"reasoning_effort": "none"},
+    },
 }
 
 

@@ -11,7 +11,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import AgentMemory
-from .schemas import MemoryCreate, MemoryOut, MemorySearchHit, MemoryUpdate
+from .schemas import MemoryCreate, MemorySearchHit, MemoryUpdate
 
 DUPLICATE_THRESHOLD = 0.9
 SEARCH_THRESHOLD = 0.2
@@ -182,7 +182,3 @@ async def search_memories(
             )
     hits.sort(key=lambda item: item.score, reverse=True)
     return hits[: max(0, limit)]
-
-
-def to_out(row: AgentMemory) -> MemoryOut:
-    return MemoryOut.model_validate(row)

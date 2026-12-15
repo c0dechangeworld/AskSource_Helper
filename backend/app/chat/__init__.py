@@ -14,7 +14,7 @@ from .chat_manager import (
     load_tools,
 )
 from .schemas import ChatRequest
-from .service import astream_chat
+from .service import astream_chat, astream_resume
 
 __all__ = [
     "ChatRequest",
@@ -24,4 +24,5 @@ __all__ = [
     "DEFAULT_SYSTEM_PROMPT",
     "load_tools",
     "astream_chat",
+    "astream_resume",
 ]

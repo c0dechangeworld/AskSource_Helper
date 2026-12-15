@@ -94,12 +94,5 @@ class MemoryPipeline:
             # 后台抽取失败不能影响对话；下一轮还会继续尝试
             return
 
-    async def flush_session(self, agent_id: int, user_id: int) -> None:
-        """session 结束保底：把未达阈值的尾部轮次也抽掉。"""
-        key = (agent_id, user_id)
-        pending = self._buffers.pop(key, [])
-        if pending:
-            await self._flush(key, pending)
-
 
 pipeline = MemoryPipeline()

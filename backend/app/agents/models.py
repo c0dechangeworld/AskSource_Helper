@@ -28,6 +28,8 @@ class Agent(Base):
     thinking: Mapped[bool] = mapped_column(Boolean, default=False)
     # 工具白名单；NULL = 允许模型池里的全部工具，[] = 不允许任何工具
     tool_names_json: Mapped[list[str] | None] = mapped_column(JSON, nullable=True, default=None)
+    # HITL 策略：NULL = 用注册表默认；{} = 该 agent 关闭审批；{"tools": [...], "ttl_seconds": 900}
+    hitl_json: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
     # 当前生效的 prompt 版本；agent_prompts 里可以留完整历史
     active_prompt_version: Mapped[int] = mapped_column(Integer, default=1)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
