@@ -398,6 +398,34 @@ def test_model_agent_puts_code_model_into_context(monkeypatch):
 # ---------------------------------------------------------------- 独立部署链路
 
 
+def test_orchestrator_model_defaults_to_fast_and_env_can_follow_thinking(monkeypatch):
+    """编排器内部节点默认走快速档，SQLCODE_ORCHESTRATOR_THINKING=1 时才跟随深度档。"""
+    from app.chat import chat_manager as chat_manager_module
+    from app.graph.runtime_context import ORCHESTRATOR_MODEL_CONTEXT_KEY
+
+    def fake_build(platform, model, thinking, **_kwargs):
+        return _TaggedModel(tag="on" if thinking else "off")
+
+    monkeypatch.setattr(chat_manager_module, "build_model", fake_build)
+    monkeypatch.delenv("SQLCODE_ORCHESTRATOR_THINKING", raising=False)
+    agent = chat_manager_module.ModelAgent("p", "m", supports_thinking=True, tools=[])
+    graph = _CaptureGraph()
+    agent.agent = graph
+
+    async def drain(**kwargs):
+        async for _ in agent.astream([], **kwargs):
+            pass
+
+    asyncio.run(drain(thinking=True))
+    assert graph.context[ORCHESTRATOR_MODEL_CONTEXT_KEY] is agent.chat_model
+    # 代码代理仍跟随深度档，不受编排器快速档影响
+    assert graph.context[CODE_MODEL_CONTEXT_KEY] is agent.thinking_model
+
+    monkeypatch.setenv("SQLCODE_ORCHESTRATOR_THINKING", "1")
+    asyncio.run(drain(thinking=True))
+    assert graph.context[ORCHESTRATOR_MODEL_CONTEXT_KEY] is agent.thinking_model
+
+
 def test_model_agent_puts_session_id_into_context(monkeypatch):
     """会话 id 要进图上下文，供 analyze_data 传给沙箱做产物隔离"""
     from app.chat import chat_manager as chat_manager_module

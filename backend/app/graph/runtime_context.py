@@ -14,6 +14,9 @@ from __future__ import annotations
 
 from typing import Any, TypedDict
 
+# 编排器专用模型键：与 code_model 分开，编排器可默认走快速档而不影响代码代理
+ORCHESTRATOR_MODEL_CONTEXT_KEY = "orchestrator_model"
+
 
 class ChatRuntimeContext(TypedDict, total=False):
     """一次对话轮的图上下文；字段都可缺省，缺省按「不开深度、不限工具」处理。"""
@@ -22,4 +25,5 @@ class ChatRuntimeContext(TypedDict, total=False):
     tool_names: list[str] | None
     hitl_tools: list[str] | None
     code_model: Any
+    orchestrator_model: Any
     code_session_id: str

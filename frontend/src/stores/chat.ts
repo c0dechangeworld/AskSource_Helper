@@ -27,8 +27,10 @@ export interface ToolCall {
   state: 'running' | 'done'
   /** 该次工具调用产生的引用（网页搜索完成后可据此展示站点图标与标题） */
   citations: ChatCitation[]
-  /** 工具结果的展示摘要（后端已截断），时间线展开区显示 */
+  /** 工具结果的展示摘要（后端已截断），用于折叠态/提示 */
   preview: string
+  /** 工具完整结果（历史取 result_text、实时取 tool_end.result），展开区完整渲染 */
+  result: string
   /** done / rejected / error；历史工具行据此显示「已拒绝」而不是「完成」 */
   status: string
   /** '' / approve / edit / reject / respond */
@@ -199,6 +201,7 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
           state: 'running',
           citations: [],
           preview: '',
+          result: '',
           status: 'done',
           decision: '',
         })
@@ -217,9 +220,14 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
       const call =
         bubble.toolCalls.find((c) => (event.call_id ? c.callId === event.call_id : false)) ??
         [...bubble.toolCalls].reverse().find((c) => c.name === event.tool && c.state === 'running')
+      const preview = event.preview || ''
+      const result = event.result || preview
+      const failed = event.status === 'error'
       if (call) {
         call.state = 'done'
-        call.preview = event.preview || ''
+        call.preview = preview
+        call.result = result
+        if (failed) call.status = 'error'
       } else {
         bubble.toolCalls.push({
           callId: event.call_id,
@@ -227,8 +235,9 @@ function applyEvent(event: ChatEvent, bubble: ChatMessage) {
           input: {},
           state: 'done',
           citations: [],
-          preview: event.preview || '',
-          status: 'done',
+          preview,
+          result,
+          status: failed ? 'error' : 'done',
           decision: '',
         })
         bubble.steps.push({
@@ -397,6 +406,7 @@ async function loadSession(
             state: 'done',
             citations: callCitations.sort((a, b) => a.index - b.index),
             preview: (tc.preview || tc.result_text || '').trim(),
+            result: (tc.result_text || tc.preview || '').trim(),
             status: tc.status ?? 'done',
             decision: tc.decision ?? '',
           })

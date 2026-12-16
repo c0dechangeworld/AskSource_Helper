@@ -627,7 +627,8 @@ def test_tool_message_becomes_citations_instead_of_answer_text(monkeypatch):
     assert events[3] == {
         "type": "tool_end", "tool": "web_search", "call_id": "call_w",
         "preview": "检索「q」得到 1 条结果：[1] A",
-        "result": "检索「q」得到 1 条结果：[1] A", "duration_ms": 500,
+        "result": "检索「q」得到 1 条结果：[1] A",
+        "status": "done", "duration_ms": 500,
     }
     assert events[4]["duration_ms"] == 1250
     body = "".join(e["text"] for e in events if e["type"] == "token")

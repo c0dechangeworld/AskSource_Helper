@@ -3,6 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import ChatMarkdown from './ChatMarkdown.vue'
 import HitlApprovalCard from './HitlApprovalCard.vue'
 import SiteIcon from './SiteIcon.vue'
+import CodeBlock from './CodeBlock.vue'
+import ToolResultBlock from './ToolResultBlock.vue'
 import { useChat, type AnalysisStep, type ChatMessage } from '../stores/chat'
 import type { HitlDecision } from '../api/chat'
 import { useUi } from '../stores/ui'
@@ -357,6 +359,18 @@ function toggleTool(i: number, si: number) {
   const key = stepKey(i, si)
   toolExpanded.value[key] = !toolExpanded.value[key]
 }
+/** 当前消息是否有展开中的思考/工具条目（用于放大时间线可视区） */
+function hasOpenTimelineItem(i: number, m: ChatMessage): boolean {
+  return stepRows(m).some((row, si) => {
+    if (row.step.kind === 'thought') {
+      return isThoughtExpandable(row.step) && isThoughtOpen(i, m, si)
+    }
+    if (row.step.kind === 'tool') {
+      return toolExpandable(m, row.step) && isToolOpen(i, si)
+    }
+    return false
+  })
+}
 /** 本轮是否有待人工确认的审批（审批卡嵌在时间线里，此时必须保持展开） */
 function hasPendingApproval(m: ChatMessage): boolean {
   return Boolean(m.interrupt) && !m.interruptDecision
@@ -416,6 +430,13 @@ function toolRejectedOf(m: ChatMessage, step: AnalysisStep): boolean {
   return call?.status === 'rejected'
 }
 
+/** 工具步是否执行失败（失败结果以说明文本返回，落库/实时状态标为 error） */
+function toolFailedOf(m: ChatMessage, step: AnalysisStep): boolean {
+  if (step.kind !== 'tool') return false
+  const call = m.toolCalls.find((c) => (c.callId || c.name) === step.key)
+  return call?.status === 'error'
+}
+
 /** 工具步的实时状态：按配对键回查 toolCalls，结束/缺记录都按完成处理 */
 function toolStateOf(m: ChatMessage, step: AnalysisStep): 'running' | 'done' {
   if (step.kind !== 'tool') return 'done'
@@ -436,11 +457,29 @@ function toolArgsText(m: ChatMessage, step: AnalysisStep): string {
     return String(args)
   }
 }
+/** SQL 工具入参单独渲染成代码块，避免 JSON 转义后的 \n 挤成一团 */
+function toolSql(m: ChatMessage, step: AnalysisStep): string {
+  const args = toolCallOf(m, step)?.input as Record<string, unknown> | undefined
+  return typeof args?.sql === 'string' ? args.sql : ''
+}
+function toolOtherArgs(m: ChatMessage, step: AnalysisStep): Array<[string, string]> {
+  const args = (toolCallOf(m, step)?.input ?? {}) as Record<string, unknown>
+  return Object.entries(args)
+    .filter(([key]) => key !== 'sql')
+    .map(([key, value]) => [
+      key,
+      typeof value === 'string' ? value : JSON.stringify(value),
+    ])
+}
 function toolResultText(m: ChatMessage, step: AnalysisStep): string {
-  return (toolCallOf(m, step)?.preview || '').trim()
+  const call = toolCallOf(m, step)
+  return (call?.result || call?.preview || '').trim()
 }
 function toolExpandable(m: ChatMessage, step: AnalysisStep): boolean {
-  return [toolArgsText(m, step), toolResultText(m, step)].some((t) => t.includes('\n'))
+  return (
+    Boolean(toolSql(m, step)) ||
+    [toolArgsText(m, step), toolResultText(m, step)].some((t) => t.includes('\n'))
+  )
 }
 
 /** 行内摘要：思考步取思考正文，工具步优先取 SQL / 检索词这类最有信息量的入参 */
@@ -937,7 +976,13 @@ onBeforeUnmount(() => {
                   :ref="(el) => setReasoningRef(i, el)"
                   @scroll="onReasoningScroll(i, $event)"
                   class="relative overflow-y-auto scroll-thin"
-                  :class="hasPendingApproval(m) ? 'max-h-[28rem]' : 'max-h-72'"
+                  :class="
+                    hasPendingApproval(m)
+                      ? 'max-h-[28rem]'
+                      : hasOpenTimelineItem(i, m)
+                        ? 'timeline-scroll-open'
+                        : 'max-h-72'
+                  "
                 >
                   <!-- 连接线贯穿各步图标中心；图标用页面底色遮住线，做出时间轴效果 -->
                   <div class="absolute left-[8px] top-3 bottom-3 w-px bg-stone-200" aria-hidden="true"></div>
@@ -999,6 +1044,21 @@ onBeforeUnmount(() => {
                         class="h-[13px] w-[13px] animate-spin rounded-full border-[1.5px] border-emerald-600/25 border-t-emerald-600"
                       ></span>
                       <svg
+                        v-else-if="toolFailedOf(m, row.step)"
+                        width="15"
+                        height="15"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="1.8"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        class="shrink-0 text-red-500"
+                      >
+                        <circle cx="12" cy="12" r="9" />
+                        <path d="m9 9 6 6M15 9l-6 6" />
+                      </svg>
+                      <svg
                         v-else
                         width="15"
                         height="15"
@@ -1030,6 +1090,7 @@ onBeforeUnmount(() => {
                         <button
                           type="button"
                           class="group/thought -mx-1 flex w-[calc(100%+0.5rem)] cursor-pointer items-center gap-1.5 rounded-md px-1 py-0.5 text-left text-[13px] leading-[1.45] transition hover:bg-stone-100/70"
+                          :class="isThoughtOpen(i, m, si) ? 'timeline-sticky-header' : ''"
                           :title="isThoughtOpen(i, m, si) ? '点击收起思考' : '点击展开思考'"
                           @click="toggleThought(i, m, si)"
                         >
@@ -1054,10 +1115,18 @@ onBeforeUnmount(() => {
                             :title="stepDetail(m, row.step)"
                           >{{ stepDetail(m, row.step) }}</span>
                         </button>
-                        <p
+                        <div
                           v-show="isThoughtOpen(i, m, si)"
-                          class="mt-1 whitespace-pre-wrap break-words rounded-lg bg-stone-50 px-2.5 py-2 text-[12.5px] leading-[1.6] text-stone-600"
-                        >{{ row.step.text }}</p>
+                          class="mt-1.5 rounded-xl border border-stone-200/80 bg-stone-50 px-3 py-2"
+                        >
+                          <div class="mb-1 flex items-center gap-1.5 text-[10.5px] font-medium uppercase tracking-wide text-stone-400">
+                            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                              <path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2.3h6c0-1.1.4-1.8 1-2.3A7 7 0 0 0 12 2Z" />
+                            </svg>
+                            思考过程
+                          </div>
+                          <p class="scroll-thin max-h-72 overflow-auto whitespace-pre-wrap break-words text-[12.5px] leading-[1.7] text-stone-600">{{ row.step.text }}</p>
+                        </div>
                         </template>
                       </div>
                       <div v-else>
@@ -1065,6 +1134,7 @@ onBeforeUnmount(() => {
                           v-if="toolExpandable(m, row.step)"
                           type="button"
                           class="group/tool -mx-1 flex w-[calc(100%+0.5rem)] cursor-pointer items-baseline gap-1.5 rounded-md px-1 py-0.5 text-left text-[13px] leading-[1.45] transition hover:bg-stone-100/70"
+                          :class="isToolOpen(i, si) ? 'timeline-sticky-header' : ''"
                           :title="isToolOpen(i, si) ? '点击收起' : '点击展开'"
                           @click="toggleTool(i, si)"
                         >
@@ -1092,6 +1162,10 @@ onBeforeUnmount(() => {
                             class="shrink-0 self-center rounded-full bg-red-50 px-1.5 py-0.5 text-[10.5px] text-red-500"
                           >已拒绝</span>
                           <span
+                            v-else-if="toolFailedOf(m, row.step)"
+                            class="shrink-0 self-center rounded-full bg-red-50 px-1.5 py-0.5 text-[10.5px] text-red-500"
+                          >失败</span>
+                          <span
                             v-else-if="toolStateOf(m, row.step) === 'running'"
                             class="dots shrink-0 self-center text-stone-400"
                           ></span>
@@ -1107,22 +1181,52 @@ onBeforeUnmount(() => {
                             class="shrink-0 rounded-full bg-red-50 px-1.5 py-0.5 text-[10.5px] text-red-500"
                           >已拒绝</span>
                           <span
+                            v-else-if="toolFailedOf(m, row.step)"
+                            class="shrink-0 rounded-full bg-red-50 px-1.5 py-0.5 text-[10.5px] text-red-500"
+                          >失败</span>
+                          <span
                             v-else-if="toolStateOf(m, row.step) === 'running'"
                             class="dots shrink-0 text-stone-400"
                           ></span>
                         </div>
                         <div
                           v-if="toolExpandable(m, row.step) && isToolOpen(i, si)"
-                          class="mt-1 space-y-1.5 rounded-lg bg-stone-50 px-2.5 py-2 text-[12px] leading-[1.55] text-stone-600"
+                          class="mt-1.5 space-y-2 rounded-xl border border-stone-200/80 bg-stone-50/80 p-2 text-[12px] leading-[1.55] text-stone-600"
                         >
-                          <div v-if="toolArgsText(m, row.step)">
-                            <div class="text-[11px] text-stone-400">入参</div>
-                            <pre class="whitespace-pre-wrap break-words font-mono text-[11.5px] text-stone-600">{{ toolArgsText(m, row.step) }}</pre>
-                          </div>
-                          <div v-if="toolResultText(m, row.step)">
-                            <div class="text-[11px] text-stone-400">结果</div>
-                            <pre class="whitespace-pre-wrap break-words font-mono text-[11.5px] text-stone-600">{{ toolResultText(m, row.step) }}</pre>
-                          </div>
+                          <template v-if="toolSql(m, row.step)">
+                            <CodeBlock
+                              :text="toolSql(m, row.step)"
+                              language="sql"
+                              title="SQL"
+                              max-height="320px"
+                            />
+                            <div
+                              v-if="toolOtherArgs(m, row.step).length"
+                              class="flex flex-wrap items-center gap-1.5 px-0.5"
+                            >
+                              <span class="text-[10.5px] text-stone-400">其他参数</span>
+                              <span
+                                v-for="[key, value] in toolOtherArgs(m, row.step)"
+                                :key="key"
+                                class="inline-flex max-w-full items-baseline gap-1 rounded-md border border-stone-200 bg-white/70 px-1.5 py-0.5 text-[10.5px] text-stone-500"
+                              >
+                                <span class="shrink-0 text-stone-400">{{ key }}</span>
+                                <span class="min-w-0 break-all font-mono text-stone-600">{{ value }}</span>
+                              </span>
+                            </div>
+                          </template>
+                          <CodeBlock
+                            v-else-if="toolArgsText(m, row.step)"
+                            :text="toolArgsText(m, row.step)"
+                            language="json"
+                            title="入参"
+                            max-height="260px"
+                          />
+                          <ToolResultBlock
+                            v-if="toolResultText(m, row.step)"
+                            :text="toolResultText(m, row.step)"
+                            :failed="toolFailedOf(m, row.step)"
+                          />
                         </div>
                         <!-- 网页搜索的来源小卡：保留原功能，收在本步下方 -->
                         <div

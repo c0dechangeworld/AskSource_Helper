@@ -9,8 +9,12 @@ const props = withDefaults(
   defineProps<{
     content: string
     final?: boolean
+    /** 嵌在工具结果卡片里时用更紧凑的字号与间距 */
+    compact?: boolean
+    /** 工具结果里的 [n] 不需要变成可点击来源 chip */
+    decorateCitations?: boolean
   }>(),
-  { final: true },
+  { final: true, compact: false, decorateCitations: true },
 )
 
 /** 通知父组件打开右侧来源列表；参数 [n] 暂只用于未来按编号定位 */
@@ -39,7 +43,7 @@ function decorate() {
   decorating = true
   try {
     decorateTables(el)
-    decorateCitations(el)
+    if (props.decorateCitations) decorateCitations(el)
   } finally {
     decorating = false
   }
@@ -128,7 +132,7 @@ onBeforeUnmount(() => observer?.disconnect())
 </script>
 
 <template>
-  <div ref="root" class="chat-markdown" @click="onClick">
+  <div ref="root" class="chat-markdown" :class="{ 'chat-markdown-compact': compact }" @click="onClick">
     <MarkdownItVueStreaming :content="content" :streaming="!final" :theme="theme" />
   </div>
 </template>
@@ -277,4 +281,18 @@ onBeforeUnmount(() => observer?.disconnect())
 .chat-markdown :deep(tr:nth-child(even) td) {
   background: var(--md-surface);
 }
+
+/* 工具结果卡片里的紧凑排版 */
+.chat-markdown-compact {
+  font-size: 12.5px;
+  line-height: 1.65;
+}
+.chat-markdown-compact :deep(h1) { font-size: 1.18em; margin: 0.6em 0 0.3em; }
+.chat-markdown-compact :deep(h2) { font-size: 1.1em; margin: 0.6em 0 0.3em; }
+.chat-markdown-compact :deep(h3),
+.chat-markdown-compact :deep(h4) { font-size: 1.02em; margin: 0.5em 0 0.25em; }
+.chat-markdown-compact :deep(p) { margin: 0.45em 0; }
+.chat-markdown-compact :deep(.md-table-wrap) { margin: 0.5em 0; }
+.chat-markdown-compact :deep(th),
+.chat-markdown-compact :deep(td) { padding: 0.35em 0.55em; }
 </style>

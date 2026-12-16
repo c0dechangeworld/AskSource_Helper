@@ -347,6 +347,7 @@ def render_result(result: OrchestratorResult, *, session_id: str | None = None) 
     parts.append("【执行摘要】\n%s" % summary)
 
     if result.history:
+        answer_text = result.answer.strip()
         lines = ["【步骤明细】"]
         for step in result.history:
             status = _STATUS_LABELS.get(step.get("status") or "", step.get("status") or "")
@@ -355,14 +356,29 @@ def render_result(result: OrchestratorResult, *, session_id: str | None = None) 
                 % (step.get("id"), step.get("kind"), status, step.get("goal") or "")
             )
             body = _clip_lines(step.get("result") or step.get("error") or "", 1200)
-            if body:
+            if body and answer_text and (body in answer_text or answer_text in body):
+                # 单步 SQL 直接采用步骤结论时，信封里不要再重复整段表格
+                lines.append("  （结论见上，不重复展开）")
+            elif body:
                 lines.append("  " + body.replace("\n", "\n  "))
         parts.append("\n".join(lines))
 
     if result.remaining:
         lines = ["【未执行步骤】"]
         for step in result.remaining:
-            lines.append("- [%s] %s：%s" % (step.get("id"), step.get("kind"), step.get("goal") or ""))
+            line = "- [%s] %s：%s" % (
+                step.get("id"),
+                step.get("kind"),
+                step.get("goal") or "",
+            )
+            attempt = int(step.get("attempt") or 1)
+            error = (step.get("error") or "").strip()
+            if attempt > 1 or error:
+                line += "（已尝试 %d 次未完成%s）" % (
+                    attempt,
+                    "：" + _clip_lines(error, 120) if error else "",
+                )
+            lines.append(line)
         parts.append("\n".join(lines))
 
     artifacts: list[dict[str, Any]] = []

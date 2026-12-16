@@ -17,7 +17,9 @@ model / sql_tools / run_code_task 就把整条编排链路钉住，不连库也�
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Sequence
@@ -37,6 +39,7 @@ from .prompts import (
 from .state import (
     MAX_ERROR_STREAK,
     MAX_REPLANS,
+    MAX_SQL_TOOL_CALLS,
     MAX_SQL_TURNS,
     MAX_STEP_ATTEMPTS,
     MAX_TOTAL_STEPS,
@@ -46,6 +49,7 @@ from .state import (
     STATUS_INSUFFICIENT,
     STATUS_OK,
     STEP_CODE,
+    STEP_SQL,
     OrchestratorState,
     PlanStep,
     parse_plan,
@@ -165,12 +169,33 @@ def _append_trace(state: OrchestratorState, note: str) -> list[str]:
     return [*(state.get("trace") or []), note]
 
 
-async def _ask(deps: OrchestratorDeps, system: str, user: str) -> str:
-    """一次纯文本模型调用；异常向上抛，由节点决定降级方式。"""
-    ai = await deps.model.ainvoke(
+def _remaining_seconds(state: OrchestratorState) -> float | None:
+    """整次编排的剩余墙钟秒数；没有 deadline 时返回 None。"""
+    deadline = state.get("deadline_ts")
+    if not deadline:
+        return None
+    return max(0.0, float(deadline) - time.monotonic())
+
+
+async def _ask(
+    deps: OrchestratorDeps,
+    system: str,
+    user: str,
+    *,
+    timeout: float | None = None,
+) -> str:
+    """一次纯文本模型调用；异常向上抛，由节点决定降级方式。
+
+    timeout 按整次编排剩余墙钟设置，避免单次慢模型调用把 300s 预算拖穿。
+    """
+    coro = deps.model.ainvoke(
         [SystemMessage(content=system), HumanMessage(content=user)],
         config=deps.model_config(),
     )
+    if timeout is None:
+        ai = await coro
+    else:
+        ai = await asyncio.wait_for(coro, timeout=max(1.0, float(timeout)))
     return text_of(getattr(ai, "content", ""))
 
 
@@ -215,6 +240,15 @@ def _step_target(step: PlanStep) -> str:
     note = (step.get("note") or "").strip()
     if note:
         parts.append("依赖/口径：%s" % note)
+    attempt = int(step.get("attempt") or 1)
+    if attempt > 1:
+        parts.append(
+            "这是第 %d 次尝试；上一次失败原因：%s"
+            % (attempt, _clip(step.get("error") or "", 300))
+        )
+    partial = (step.get("partial") or "").strip()
+    if partial:
+        parts.append("上一次已取得的有效数据（可直接复用，不要重复查询）：\n%s" % _clip(partial, 1200))
     return "\n".join(parts)
 
 
@@ -265,12 +299,22 @@ def _finish_step(
     }
 
 
-def _retry_step(state: OrchestratorState, step: PlanStep, error: str) -> dict[str, Any]:
-    """原步重试：游标不动、attempt 加一；是否还能重试由 _error_update 判断。"""
+def _retry_step(
+    state: OrchestratorState, step: PlanStep, error: str, partial: str = ""
+) -> dict[str, Any]:
+    """原步重试：游标不动、attempt 加一；是否还能重试由 _error_update 判断。
+
+    partial 是失败前已经拿到的工具结果，写回计划步骤供下一次尝试直接复用。
+    """
     plan = list(state.get("plan") or [])
     cursor = int(state.get("cursor") or 0)
     attempt = int(step.get("attempt") or 1) + 1
-    plan[cursor] = {**step, "attempt": attempt, "error": error}  # type: ignore[assignment]
+    plan[cursor] = {  # type: ignore[assignment]
+        **step,
+        "attempt": attempt,
+        "error": error,
+        "partial": partial or step.get("partial") or "",
+    }
     return {
         "plan": plan,
         "last_status": STATUS_ERROR,
@@ -300,7 +344,7 @@ def _error_update(
     attempt = int(step.get("attempt") or 1)
     streak = int(state.get("error_streak") or 0) + 1
     if attempt < MAX_STEP_ATTEMPTS and streak < MAX_ERROR_STREAK:
-        return _retry_step(state, step, error)
+        return _retry_step(state, step, error, result)
     return _finish_step(
         state,
         step,
@@ -347,11 +391,17 @@ async def plan_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[st
     """把用户问题拆成有序步骤；解析失败时降级为单个 code 步骤。"""
     brief = _problem_text(state)
     try:
-        reply = await _ask(deps, PLAN_SYSTEM, brief)
+        timeout = _remaining_seconds(state)
+        reply = await _ask(deps, PLAN_SYSTEM, brief, timeout=timeout)
         steps = parse_plan(reply, start_id=1)
         if not steps:
             # 只补一次格式修复，不做多轮重试：规划失败本身就该尽快降级
-            reply = await _ask(deps, PLAN_SYSTEM + "\n\n" + PLAN_REPAIR, brief)
+            reply = await _ask(
+                deps,
+                PLAN_SYSTEM + "\n\n" + PLAN_REPAIR,
+                brief,
+                timeout=_remaining_seconds(state),
+            )
             steps = parse_plan(reply, start_id=1)
     except Exception as exc:
         logger.warning("规划节点模型调用失败：%s", exc)
@@ -384,6 +434,66 @@ async def plan_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[st
 
 # ---------------------------------------------------------------- sql
 
+def _partial_text(successes: Sequence[tuple[str, str, str]]) -> str:
+    """把失败前已经成功返回的查询结果压成可复用的部分结果文本。"""
+    if not successes:
+        return ""
+    lines = ["执行中断前已成功返回的查询结果（可直接复用，不要重复查询）："]
+    for name, arg, output in successes[-3:]:
+        body = _clip(output, 800).replace("\n", "\n  ")
+        lines.append("- %s(%s)\n  %s" % (name, _clip(arg, 200), body))
+    return _clip("\n".join(lines), 2000)
+
+
+def _finish_deadline_step(
+    state: OrchestratorState, step: PlanStep, partial: str
+) -> dict[str, Any]:
+    """步骤执行中撞到整次 deadline：把已取得的部分结果写进 history 后直接收尾。"""
+    update = _finish_step(
+        state,
+        step,
+        status=STATUS_ERROR,
+        result=partial,
+        error="整体超时，中断当前 SQL 步",
+    )
+    update["last_status"] = STATUS_DEADLINE
+    update["trace"] = _append_trace(state, "整体超时，中断 SQL 步（保留已取得的部分结果）")
+    return update
+
+
+def _finalize_retry_on_stop(
+    state: OrchestratorState, step: PlanStep, stopped: dict[str, Any]
+) -> dict[str, Any]:
+    """重试被预算拦下时，把上一步尝试的失败与部分结果落进 history，别让它变成「未执行」。"""
+    if not state.get("retry_pending"):
+        return stopped
+    update = _finish_step(
+        state,
+        step,
+        status=STATUS_ERROR,
+        result=step.get("partial") or "",
+        error=step.get("error") or "执行预算用尽，停止重试",
+    )
+    update["last_status"] = stopped.get("last_status") or STATUS_DEADLINE
+    trace = list(stopped.get("trace") or [])
+    trace.append(
+        "[%s] %s 停止重试，已保留失败前取得的部分结果" % (step.get("id"), step.get("kind"))
+    )
+    update["trace"] = trace
+    return update
+
+
+def _sql_token_set(sql: str) -> set[str]:
+    """SQL 粗粒度词集合，用于近似重复查询提示（不做语法解析）。"""
+    return set(re.findall(r"[a-z_][a-z0-9_]*|\d+|[\u4e00-\u9fff]+", (sql or "").lower()))
+
+
+def _sql_similarity(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
 async def sql_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[str, Any]:
     """在当前 SQL 步上跑一个有界 ReAct 循环，产出带状态标记的结论。"""
     step = _current_step(state)
@@ -391,7 +501,7 @@ async def sql_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[str
         return _stop_update(state, "没有可执行的步骤")
     stopped = _out_of_budget(state)
     if stopped is not None:
-        return stopped
+        return _finalize_retry_on_stop(state, step, stopped)
 
     tools = list(deps.sql_tools)
     if not tools:
@@ -411,17 +521,48 @@ async def sql_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[str
             )
         ),
     ]
+    successes: list[tuple[str, str, str]] = []
+    seen_sql: set[str] = set()
+    executed_sqls: list[tuple[str, set[str]]] = []
+    tool_calls_used = 0
     try:
         bound = deps.model.bind_tools(tools) if tools else deps.model
-        for _ in range(MAX_SQL_TURNS):
-            ai = await bound.ainvoke(messages, config=deps.model_config())
+        for turn in range(MAX_SQL_TURNS):
+            # 每轮都检查墙钟：只在节点入口查的话，一步能跑过 deadline 再继续收尾
+            if _past_deadline(state):
+                return _counted(_finish_deadline_step(state, step, _partial_text(successes)))
+            # 最后一轮或工具预算用尽后不再绑定工具，强制模型基于已有结果写结论
+            force_text = (
+                turn >= MAX_SQL_TURNS - 1 or tool_calls_used >= MAX_SQL_TOOL_CALLS
+            )
+            active_model = deps.model if force_text else bound
+            remaining = _remaining_seconds(state)
+            try:
+                if remaining is None:
+                    ai = await active_model.ainvoke(messages, config=deps.model_config())
+                else:
+                    ai = await asyncio.wait_for(
+                        active_model.ainvoke(messages, config=deps.model_config()),
+                        timeout=max(1.0, remaining),
+                    )
+            except asyncio.TimeoutError:
+                return _counted(
+                    _finish_deadline_step(state, step, _partial_text(successes))
+                )
             messages.append(ai)
             last_text = text_of(getattr(ai, "content", ""))
             calls = list(getattr(ai, "tool_calls", None) or [])
             if not calls:
                 status, body = parse_step_verdict(last_text)
                 if not body.strip():
-                    return _counted(_error_update(state, step, "SQL 步没有给出结论"))
+                    return _counted(
+                        _error_update(
+                            state,
+                            step,
+                            "SQL 步没有给出结论",
+                            result=_partial_text(successes),
+                        )
+                    )
                 return _counted(_finish_step(state, step, status=status, result=body))
             for call in calls:
                 name = str(call.get("name") or "")
@@ -430,22 +571,72 @@ async def sql_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[str
                 tool = by_name.get(name)
                 if tool is None:
                     output = "未知工具 %s，可用：%s" % (name, "、".join(by_name))
+                elif tool_calls_used >= MAX_SQL_TOOL_CALLS:
+                    output = (
+                        "本步工具调用预算已用尽，请基于已有结果直接给出结论并写 STATUS 标记。"
+                    )
                 else:
-                    try:
-                        output = str(await tool.ainvoke(args))
-                    except Exception as exc:  # 工具自身已兜底，这里防假实现
-                        output = "工具 %s 执行失败：%s" % (name, exc)
+                    sql_key = ""
+                    if name == "texttosql_query":
+                        sql_key = re.sub(
+                            r"\s+", " ", str(args.get("sql") or "")
+                        ).strip().lower()
+                    if sql_key and sql_key in seen_sql:
+                        output = (
+                            "该 SQL 与之前执行过的查询重复，结果已在上文，"
+                            "请直接汇总结论，不要重复执行。"
+                        )
+                    else:
+                        if sql_key:
+                            seen_sql.add(sql_key)
+                        similar_hint = ""
+                        if sql_key:
+                            tokens = _sql_token_set(sql_key)
+                            best = max(
+                                (
+                                    _sql_similarity(tokens, prev_tokens)
+                                    for _, prev_tokens in executed_sqls
+                                ),
+                                default=0.0,
+                            )
+                            if best >= 0.85:
+                                similar_hint = (
+                                    "\n（提示：该 SQL 与之前执行过的查询高度相似，"
+                                    "若结论已明确请勿重复查询，直接汇总结论。）"
+                                )
+                        tool_calls_used += 1
+                        try:
+                            output = str(await tool.ainvoke(args))
+                        except Exception as exc:  # 工具自身已兜底，这里防假实现
+                            output = "工具 %s 执行失败：%s" % (name, exc)
+                        if sql_key:
+                            executed_sqls.append((sql_key, _sql_token_set(sql_key)))
+                        ok_query = not output.startswith(
+                            ("查询执行失败", "查询超时", "查询被拒绝")
+                        )
+                        if name == "texttosql_query" and ok_query:
+                            successes.append((name, str(args.get("sql") or ""), output))
+                        if ok_query and similar_hint:
+                            output += similar_hint
                 messages.append(ToolMessage(output, tool_call_id=call_id, name=name))
     except Exception as exc:
         logger.warning("SQL 节点执行失败：%s", exc)
-        return _counted(_error_update(state, step, "SQL 步执行失败：%s" % exc))
+        return _counted(
+            _error_update(
+                state,
+                step,
+                "SQL 步执行失败：%s" % exc,
+                result=_partial_text(successes),
+            )
+        )
 
-    # 轮数用尽还没有最终回复：按报错处理，交给重试/重规划
+    # 轮数用尽还没有最终回复：保留已拿到的查询结果，按报错处理交给重试/重规划
     return _counted(
         _error_update(
             state,
             step,
             "SQL 步在 %d 轮工具调用内没有给出结论" % MAX_SQL_TURNS,
+            result=_partial_text(successes),
         )
     )
 
@@ -487,6 +678,12 @@ def _code_background(state: OrchestratorState, step: PlanStep) -> str:
     note = (step.get("note") or "").strip()
     if note:
         parts.append("【本步要求】%s" % note)
+    attempt = int(step.get("attempt") or 1)
+    if attempt > 1:
+        parts.append(
+            "【上次失败】第 %d 次尝试失败原因：%s"
+            % (attempt, _clip(step.get("error") or "", 300))
+        )
     if state.get("history"):
         parts.append("【已完成步骤】\n%s" % _evidence(state))
     return "\n\n".join(parts)
@@ -503,6 +700,10 @@ async def code_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[st
 
     goal = (step.get("goal") or "") + CODE_STATUS_INSTRUCTION
     deliverable = (state.get("deliverable") or "").strip() or "结论与关键数字"
+    remaining = _remaining_seconds(state)
+    code_kwargs: dict[str, Any] = {}
+    if remaining is not None:
+        code_kwargs["deadline_s"] = max(1.0, min(240.0, remaining))
     try:
         result = await deps.run_code_task(
             goal,
@@ -511,6 +712,7 @@ async def code_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[st
             model=deps.model,
             callbacks=deps.callbacks,
             session_id=deps.session_id,
+            **code_kwargs,
         )
     except Exception as exc:
         logger.warning("代码节点执行失败：%s", exc)
@@ -591,7 +793,9 @@ async def replan_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[
         ]
     )
     try:
-        reply = await _ask(deps, REPLAN_SYSTEM, brief)
+        reply = await _ask(
+            deps, REPLAN_SYSTEM, brief, timeout=_remaining_seconds(state)
+        )
         steps = parse_plan(reply, start_id=next_id)
     except Exception as exc:
         logger.warning("重规划节点模型调用失败：%s", exc)
@@ -667,6 +871,23 @@ async def answer_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[
             "trace": _append_trace(state, "无可用步骤结果，直接收尾"),
         }
 
+    # 单步 SQL 成功且没有重规划时，步骤结论本身已是完整答复：跳过汇总模型调用，
+    # 省一次长延迟和一份重复表格输出（多步/代码步仍走模型汇总）。
+    if (
+        stop_reason == "done"
+        and len(history) == 1
+        and history[0].get("kind") == STEP_SQL
+        and history[0].get("status") == STATUS_OK
+        and int(state.get("replans") or 0) == 0
+    ):
+        body = (history[0].get("result") or "").strip()
+        if body:
+            return {
+                "final_answer": body,
+                "stop_reason": "done",
+                "trace": _append_trace(state, "单步 SQL 成功，直接采用步骤结论"),
+            }
+
     brief = "\n\n".join(
         [
             _problem_text(state),
@@ -676,7 +897,9 @@ async def answer_node(state: OrchestratorState, deps: OrchestratorDeps) -> dict[
         ]
     )
     try:
-        answer = (await _ask(deps, ANSWER_SYSTEM, brief)).strip()
+        answer = (
+            await _ask(deps, ANSWER_SYSTEM, brief, timeout=_remaining_seconds(state))
+        ).strip()
     except Exception as exc:
         logger.warning("汇总节点模型调用失败：%s", exc)
         answer = ""

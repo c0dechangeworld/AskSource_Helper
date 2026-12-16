@@ -2,10 +2,12 @@ from datetime import datetime
 
 from app.prompt import (
     LOCAL_TZ,
+    RUNTIME_GUIDANCE_MARKER,
     build_system_prompt,
     compute_prompt_hash,
     section_header,
     strip_trailing_date,
+    with_runtime_tool_guidance,
 )
 
 
@@ -59,3 +61,15 @@ def test_strip_date_handles_both_xml_and_legacy_formats():
     assert strip_trailing_date(new) == "基础提示词"
     assert strip_trailing_date(old) == "基础提示词"
     assert compute_prompt_hash(new) == compute_prompt_hash(old)
+
+
+def test_runtime_guidance_appends_once_only_when_orchestrator_mounted():
+    custom = "<identity>\n自定义助手\n</identity>"
+    out = with_runtime_tool_guidance(custom, ["data_orchestrator", "current_datetime"])
+    assert out.startswith(custom)
+    assert "<tool_guidance>" in out and RUNTIME_GUIDANCE_MARKER in out
+    # 幂等：再次调用不重复追加
+    assert with_runtime_tool_guidance(out, ["data_orchestrator"]) == out
+    # 未挂载编排器 / 空提示词不改写
+    assert with_runtime_tool_guidance(custom, ["web_search"]) == custom
+    assert with_runtime_tool_guidance("", ["data_orchestrator"]) == ""

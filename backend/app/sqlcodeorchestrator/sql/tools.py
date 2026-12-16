@@ -61,6 +61,9 @@ QUERY_ROW_LIMIT = 50
 QUERY_CELL_LIMIT = 80
 # 表清单最多列多少张：全清单会留在消息里反复重发，超出部分引导去检索
 LIST_TABLES_MAX_ROWS = 120
+# 单表画像进程内短缓存：同一会话/同一轮重复 describe 不必再读库与重渲染
+PROFILE_CACHE_TTL_SECONDS = 60.0
+_PROFILE_CACHE: dict[str, tuple[float, str]] = {}
 # 单条 SQL 的语句超时（秒），防止只读查询把目标库拖住
 QUERY_TIMEOUT_SECONDS = 15
 # 禁止出现在只读查询里的关键词（按词边界匹配，避免误伤 update_time 这类列名）。
@@ -106,8 +109,11 @@ class SearchDocsArgs(BaseModel):
 class QueryArgs(BaseModel):
     sql: str = Field(
         description=(
-            "单条只读 SELECT 或 WITH 查询；不要写 INSERT/UPDATE/DELETE/DDL，"
-            "也不要写多条语句。可以先用 texttosql_describe_table 看字段名再写。"
+            "单条只读 SELECT 或 WITH 查询（目标库是 MySQL）；不要写 INSERT/UPDATE/DELETE/DDL，"
+            "也不要写多条语句。字段未知时先用 texttosql_describe_table 看字段名再写。"
+            "日期用 DATE_FORMAT/MONTH，不要用 SQLite 的 strftime；"
+            "SELECT 非聚合表达式必须与 GROUP BY 一致；"
+            "1:N JOIN 后不要直接 SUM 主表字段（会被明细行数放大）。"
             "问“哪些/是否有/算错了几个”这类需要全量判断的问题，"
             "用 COUNT/SUM(CASE WHEN)/GROUP BY 一条聚合 SQL 得出计数和结论，"
             "不要靠 LIMIT 分批翻页反复查询。"
@@ -530,7 +536,8 @@ class TextToSqlDescribeTableTool(BaseTool):
     name: str = "texttosql_describe_table"
     description: str = (
         "查看一张表的完整画像：字段名与类型、中文注释、枚举取值、关联线索、脱敏样例。"
-        "写查询前先用它确认字段名和取值格式；表名可来自 texttosql_search_docs "
+        "字段未知时先用它确认字段名和取值格式；已知信息里已经给出确认过的字段时可跳过，"
+        "不要重复查看。表名可来自 texttosql_search_docs "
         "或 texttosql_list_tables 的返回值，不要凭猜测造表名。"
     )
     args_schema: ClassVar[Any] = DescribeTableArgs
@@ -543,6 +550,10 @@ class TextToSqlDescribeTableTool(BaseTool):
         table = (table or "").strip()
         if not table:
             return "表名不能为空，请传 texttosql_search_docs 或 texttosql_list_tables 返回的表名。"
+        now = time.monotonic()
+        cached = _PROFILE_CACHE.get(table)
+        if cached is not None and now - cached[0] < PROFILE_CACHE_TTL_SECONDS:
+            return cached[1]
         try:
             async with AsyncSessionLocal() as db:
                 profile = await texttosql_service.get_table_profile(db, table)
@@ -550,7 +561,9 @@ class TextToSqlDescribeTableTool(BaseTool):
             return "%s。可先用 texttosql_search_docs 按业务含义找表，或用 texttosql_list_tables 核对表名。" % exc
         except Exception as exc:
             return "读取表画像失败：%s。" % exc
-        return _format_profile(profile)
+        rendered = _format_profile(profile)
+        _PROFILE_CACHE[table] = (now, rendered)
+        return rendered
 
     def _run(self, table: str) -> str:  # type: ignore[override]
         return "本工具需要在异步链路里执行（请用 ainvoke / astream）。"
@@ -635,10 +648,12 @@ class TextToSqlQueryTool(BaseTool):
 
     name: str = "texttosql_query"
     description: str = (
-        "对目标业务库执行单条只读 SELECT / WITH 查询，返回少量脱敏后的行。"
-        "写 SQL 前先用 texttosql_describe_table 确认表名与字段名；"
+        "对目标业务库（MySQL）执行单条只读 SELECT / WITH 查询，返回少量脱敏后的行。"
+        "字段未知时先用 texttosql_describe_table 确认表名与字段名，已知字段可直接写 SQL；"
         "只允许查询，不允许写入或改结构。行数会自动限制。"
+        "日期用 DATE_FORMAT/MONTH 而非 strftime；1:N JOIN 后不要直接 SUM 主表字段。"
         "需要判断“哪些/全部/有没有算错”时，用聚合 SQL 一次拿到结论，不要分页反复查。"
+        "聚合查询成功返回后直接汇总结论，不要为同一指标重复换写法重跑。"
     )
     args_schema: ClassVar[Any] = QueryArgs
 

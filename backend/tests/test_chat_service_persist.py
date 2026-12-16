@@ -224,3 +224,34 @@ def test_tool_call_is_persisted_in_its_own_table(recorded, monkeypatch):
     assert tool["preview"] == "摘要"
     assert tool["duration_ms"] == 120
     assert tool["citations"] == [{"index": 1, "title": "A", "url": "https://a.example"}]
+
+
+def test_collector_marks_failed_tool_result_as_error():
+    from app.chat.service import _Collector
+
+    collector = _Collector()
+    collector.feed(
+        {"type": "tool_start", "tool": "texttosql_query", "call_id": "c1", "input": {"sql": "x"}}
+    )
+    collector.feed(
+        {
+            "type": "tool_end",
+            "tool": "texttosql_query",
+            "call_id": "c1",
+            "result": "查询执行失败：(1305, 'FUNCTION wms.strftime does not exist')",
+            "preview": "查询执行失败",
+        }
+    )
+    assert collector.tool_calls[0]["status"] == "error"
+
+    collector.feed({"type": "tool_start", "tool": "texttosql_query", "call_id": "c2", "input": {}})
+    collector.feed(
+        {
+            "type": "tool_end",
+            "tool": "texttosql_query",
+            "call_id": "c2",
+            "result": "共 1 行，列：x",
+            "preview": "共 1 行",
+        }
+    )
+    assert collector.tool_calls[1]["status"] == "done"

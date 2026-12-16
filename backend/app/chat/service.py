@@ -40,7 +40,7 @@ from sqlalchemy import select
 from app.agents import service as agent_service
 from app.context.history import load_history
 from app.graph.hitl import thread_id_of
-from app.graph.stream_protocol import ev_interrupt, ev_interrupt_resolved
+from app.graph.stream_protocol import ev_interrupt, ev_interrupt_resolved, tool_result_failed
 from app.memory import set_memory_context
 from app.memory.pipeline import BufferedTurn, pipeline as memory_pipeline
 from app.session import service as session_service
@@ -146,13 +146,16 @@ class _Collector:
             if call is None:  # 乱序容错：没收到 start 也按 end 补一条
                 call = self._new_tool_call(tool, call_id, event.get("parent_call_id", ""))
                 self.tool_calls.append(call)
+            result_text = event.get("result") or event.get("preview") or ""
             call.update(
                 tool_name=tool or call.get("tool_name", ""),
                 call_id=call_id or call.get("call_id", ""),
-                result=event.get("result") or event.get("preview") or "",
+                result=result_text,
                 preview=event.get("preview", ""),
                 duration_ms=event.get("duration_ms"),
             )
+            if event.get("status") == "error" or tool_result_failed(result_text):
+                call["status"] = "error"
 
     @property
     def answer(self) -> str:

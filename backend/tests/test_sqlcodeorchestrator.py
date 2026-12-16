@@ -67,6 +67,8 @@ class _Router:
         self.sql = list(sql or [])
         self.answer = answer
         self.systems: list[str] = []
+        self.user_prompts: list[str] = []
+        self.sql_messages: list[list] = []
         self.bound: list = []
 
     def bind_tools(self, tools, **kwargs):  # noqa: ANN001
@@ -79,6 +81,9 @@ class _Router:
         if system.startswith(PLAN_SYSTEM):
             return AIMessage(content=self.plan)
         if system.startswith(SQL_STEP_SYSTEM):
+            self.sql_messages.append(list(messages))
+            if len(messages) > 1:
+                self.user_prompts.append(str(messages[1].content))
             item = self.sql.pop(0) if self.sql else "STATUS: ok"
             if isinstance(item, Exception):
                 raise item
@@ -233,7 +238,9 @@ def test_single_sql_step_plan_runs_sql_then_answer():
     assert result.replans == 0
     assert result.stop_reason == "done"
     assert [s["status"] for s in result.history] == [STATUS_OK]
-    assert result.answer == "汇总结论"
+    # 单步 SQL 成功直接采用步骤结论，不再额外调用汇总模型
+    assert result.answer == "先聚合查询"
+    assert ANSWER_SYSTEM not in model.systems
     # 生成的计划里保住了表名与口径：执行节点只能读到任务书
     assert result.history[0]["kind"] == "sql"
 
@@ -438,6 +445,118 @@ def test_render_result_reports_progress_artifacts_and_pending_steps():
     assert "【未执行步骤】" in text and "补充环比" in text
 
 
+def test_sql_prompt_pins_dialect_and_fanout_rules():
+    assert "MySQL" in SQL_STEP_SYSTEM and "strftime" in SQL_STEP_SYSTEM
+    assert "1:N JOIN" in SQL_STEP_SYSTEM and "only_full_group_by" in SQL_STEP_SYSTEM
+    assert "最大业务日期" in ANSWER_SYSTEM
+    assert "不要再排「检索并确认表结构」" in PLAN_SYSTEM
+
+
+def test_sql_duplicate_query_is_blocked_and_returns_hint():
+    tool = _FakeTool("texttosql_query", "共 1 行：42")
+    call = AIMessage(
+        content="",
+        tool_calls=[{"name": "texttosql_query", "args": {"sql": "SELECT 42"}, "id": "c1"}],
+    )
+    model = _Router(
+        plan=_plan({"kind": "sql", "goal": "查答案"}),
+        sql=[call, call, "结果 42\nSTATUS: ok"],
+    )
+    result = _run(run_orchestrator("答案是多少", deps=_deps(model, sql_tools=[tool])))
+
+    assert len(tool.calls) == 1, "相同 SQL 不应重复执行"
+    assert result.history[0]["status"] == STATUS_OK
+
+
+def test_sql_near_duplicate_query_gets_advisory_hint():
+    tool = _FakeTool("texttosql_query", "共 1 行：42")
+    first = "SELECT SUM(e.entry_amount) FROM wh_order o JOIN wh_order_entry e ON e.bill_no=o.bill_no WHERE o.bill_type='采购入库'"
+    second = "SELECT ROUND(SUM(e.entry_amount),2) FROM wh_order o JOIN wh_order_entry e ON e.bill_no=o.bill_no WHERE o.bill_type='采购入库'"
+    model = _Router(
+        plan=_plan({"kind": "sql", "goal": "查金额"}),
+        sql=[
+            AIMessage(content="", tool_calls=[{"name": "texttosql_query", "args": {"sql": first}, "id": "c1"}]),
+            AIMessage(content="", tool_calls=[{"name": "texttosql_query", "args": {"sql": second}, "id": "c2"}]),
+            "结果 42\nSTATUS: ok",
+        ],
+    )
+    result = _run(run_orchestrator("金额是多少", deps=_deps(model, sql_tools=[tool])))
+
+    assert result.history[0]["status"] == STATUS_OK
+    assert len(tool.calls) == 2
+    tool_messages = [m for m in model.sql_messages[-1] if getattr(m, "type", "") == "tool"]
+    assert any("高度相似" in str(m.content) for m in tool_messages)
+
+
+def test_sql_retry_prompt_carries_previous_error_and_partial(monkeypatch):
+    import app.sqlcodeorchestrator.nodes as nodes
+
+    monkeypatch.setattr(nodes, "MAX_SQL_TURNS", 1)
+    tool = _FakeTool("texttosql_query", "共 1 行：42")
+    call = AIMessage(
+        content="",
+        tool_calls=[{"name": "texttosql_query", "args": {"sql": "SELECT 42"}, "id": "c1"}],
+    )
+    model = _Router(
+        plan=_plan({"kind": "sql", "goal": "查答案"}),
+        sql=[call, "基于已有结果完成\nSTATUS: ok"],
+    )
+    result = _run(run_orchestrator("答案是多少", deps=_deps(model, sql_tools=[tool])))
+
+    assert result.history[0]["status"] == STATUS_OK
+    assert result.history[0]["attempt"] == 2
+    retry_prompt = model.user_prompts[1]
+    assert "上一次失败原因" in retry_prompt
+    assert "已取得的有效数据" in retry_prompt and "42" in retry_prompt
+
+
+def test_exhausted_sql_keeps_partial_when_retry_blocked_by_deadline(monkeypatch):
+    import app.sqlcodeorchestrator.nodes as nodes
+
+    monkeypatch.setattr(nodes, "MAX_SQL_TURNS", 1)
+    # 第一次进入时不超时，进入重试时才超时（模拟步骤 2 跑完 6 轮后整体预算已耗尽）
+    monkeypatch.setattr(nodes, "_past_deadline", lambda state: bool(state.get("retry_pending")))
+    tool = _FakeTool("texttosql_query", "共 1 行：42")
+    call = AIMessage(
+        content="",
+        tool_calls=[{"name": "texttosql_query", "args": {"sql": "SELECT 42"}, "id": "c1"}],
+    )
+    model = _Router(plan=_plan({"kind": "sql", "goal": "查答案"}), sql=[call])
+    result = _run(run_orchestrator("答案是多少", deps=_deps(model, sql_tools=[tool])))
+
+    assert result.stop_reason == "partial"
+    assert result.remaining == [], "已尝试的步骤不能出现在未执行步骤里"
+    assert len(result.history) == 1
+    assert result.history[0]["status"] == STATUS_ERROR
+    assert "42" in result.history[0]["result"]
+    assert "部分结果" in result.history[0]["result"] or "42" in result.history[0]["result"]
+
+
+def test_render_result_skips_duplicate_step_body_when_same_as_answer():
+    from app.sqlcodeorchestrator import OrchestratorResult
+
+    step: PlanStep = new_step(step_id=1, kind="sql", goal="统计订单")
+    step.update({"status": STATUS_OK, "result": "| 月份 | 金额 |\n|---|---|\n| 1月 | 100 |"})
+    result = OrchestratorResult(answer=step["result"], history=[step], stop_reason="done")
+    text = render_result(result)
+
+    assert text.count("| 1月 | 100 |") == 1
+    assert "结论见上" in text
+
+
+def test_render_result_marks_attempted_remaining_step():
+    from app.sqlcodeorchestrator import OrchestratorResult
+
+    step = new_step(step_id=1, kind="sql", goal="统计订单")
+    step.update({"attempt": 2, "error": "SQL 步在 6 轮工具调用内没有给出结论"})
+    result = OrchestratorResult(answer="未完成", remaining=[step], stop_reason="partial")
+    text = render_result(result)
+
+    assert "【未执行步骤】" in text
+    assert "已尝试 2 次未完成" in text
+    assert "6 轮" in text
+
+
 # ---------------------------------------------------------------- 运行日志
 
 
@@ -502,7 +621,7 @@ def test_run_journal_write_failure_does_not_break_run(tmp_path, monkeypatch):
     model = _Router(plan=_plan({"kind": "sql", "goal": "查订单数"}), sql=["1 条\nSTATUS: ok"])
     result = _run(run_orchestrator("订单数", deps=_deps(model)))
 
-    assert result.answer == "汇总结论"
+    assert result.answer == "1 条"
     assert result.log_path == ""
     assert result.history[0]["status"] == STATUS_OK
 

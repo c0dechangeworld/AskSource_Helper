@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import operator
+import os
 from typing import Annotated, Any, NotRequired, TypedDict
 
 __all__ = [
@@ -34,6 +35,7 @@ __all__ = [
     "MAX_STEP_ATTEMPTS",
     "MAX_ERROR_STREAK",
     "MAX_SQL_TURNS",
+    "MAX_SQL_TOOL_CALLS",
     "MAX_TOTAL_STEPS",
     "RECURSION_LIMIT",
     "PlanStep",
@@ -58,12 +60,26 @@ STATUS_ERROR = "error"                      # 执行报错；未超限时原步�
 STATUS_DEADLINE = "deadline"                # 超时 / 全程步数预算用尽，直接收尾
 
 
+def _env_positive_int(name: str, default: int) -> int:
+    """读取正整数环境变量；缺失/非法/非正数回落到默认值（部署期可调预算）。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 # 预算：单份计划步数、重规划次数、单步重试次数、连续失败数、单步 SQL 轮数
 MAX_STEPS = 8
 MAX_REPLANS = 2
 MAX_STEP_ATTEMPTS = 2
 MAX_ERROR_STREAK = 3
-MAX_SQL_TURNS = 6
+MAX_SQL_TURNS = _env_positive_int("SQLCODE_MAX_SQL_TURNS", 6)
+# 单步 SQL 允许执行的工具调用总次数（一轮可并行多条，按轮次计数拦不住扇出）
+MAX_SQL_TOOL_CALLS = _env_positive_int("SQLCODE_MAX_SQL_TOOL_CALLS", 10)
 # 全程执行次数上限（含重试与重规划后的新步骤）：每份计划各自 8 步 × 重规划 2 次，
 # 最坏能跑到 24 步以上，光靠 MAX_STEPS 管不住，必须有一个跨计划的硬上限。
 MAX_TOTAL_STEPS = 16
@@ -89,6 +105,7 @@ class PlanStep(TypedDict):
     note: NotRequired[str]          # 依赖关系或口径说明
     result: NotRequired[str]        # 给上级看的结论（已脱敏）
     error: NotRequired[str]
+    partial: NotRequired[str]       # 失败前已取得的有效工具结果，重试时复用
     artifacts: NotRequired[list[dict[str, Any]]]
 
 

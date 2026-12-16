@@ -51,6 +51,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -67,6 +68,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import app.tools  # noqa: F401
 from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
 from app.graph import ChatRuntimeContext, get_tool_spec, get_tools, tool_is_available
+from app.graph.runtime_context import ORCHESTRATOR_MODEL_CONTEXT_KEY
 from app.graph.stream_protocol import (
     INTERNAL_RUN_TAG,
     ev_citations,
@@ -77,7 +79,7 @@ from app.graph.stream_protocol import (
     ev_tool_end,
     ev_tool_start,
 )
-from app.prompt import build_system_prompt, date_line
+from app.prompt import build_system_prompt, date_line, with_runtime_tool_guidance
 from app.prompt import LOCAL_TZ as LOCAL_TZ  # noqa: F401  兼容测试导入
 from app.settings.llm import build_model, get_langfuse_settings, get_llm_settings
 from app.settings.models import LlmProvider
@@ -94,6 +96,9 @@ DEFAULT_SYSTEM_PROMPT = (
     "需要查数、对账、算指标或出表时，调用 data_orchestrator：把业务问题和已知口径"
     "（表名、字段、时间范围、含税与否、用户原话限定）写进 question / context，"
     "由它规划并执行 SQL 或代码步骤，不要自己拼 SQL、也不要自己写代码。"
+    "context 只写已确认的确定口径：字段名写死、不写「A 或 B」待查；只要求用户明确提出的"
+    "产出，不要擅自加按供应商/仓库等可选拆分；记忆里已确认不存在或为 0 的检查项直接"
+    "写结论，不再让编排器验证。"
     "引用只在正文里用 [n] 标注，不要在末尾另列“参考来源”清单，界面会单独展示。"
     "编排器返回的【待确认】问题必须先问用户，不要替用户做业务假设；"
     "产物下载链接必须原样写进回答，不要改写或省略。"
@@ -248,6 +253,14 @@ def filter_tools_by_call_limit(
 def compose_system_prompt(prompt: str, *, now: datetime | None = None) -> str:
     """兼容旧调用；`now` 保留旧签名，实际拼装不再追加日期。"""
     return build_system_prompt(prompt, now=now, date_line_fn=date_line)
+
+
+def _orchestrator_thinking_enabled() -> bool:
+    """编排器内部节点是否跟随深度思考档：默认走快速档，SQLCODE_ORCHESTRATOR_THINKING=1 才跟随。"""
+    raw = os.environ.get("SQLCODE_ORCHESTRATOR_THINKING")
+    if raw is None:
+        return False
+    return raw.strip().lower() not in ("", "0", "false", "off", "no")
 
 
 # 池里的索引：(平台, 模型)。一个模型一份图，思考态不在键里
@@ -590,6 +603,9 @@ class ModelAgent:
         graph_input: Any
         if resume is None:
             prompt = self.system_prompt if system_prompt is None else system_prompt
+            prompt = with_runtime_tool_guidance(
+                prompt, [_tool_name(tool) for tool in (getattr(self, "tools", None) or [])]
+            )
             head_parts = [prompt] if prompt else []
             turns: list[Any] = []
             for message in history:
@@ -617,6 +633,15 @@ class ModelAgent:
             if (use_thinking and thinking_model is not None)
             else getattr(self, "chat_model", None)
         )
+        orchestrator_model = (
+            thinking_model
+            if (
+                use_thinking
+                and thinking_model is not None
+                and _orchestrator_thinking_enabled()
+            )
+            else getattr(self, "chat_model", None)
+        )
         astream_kwargs: dict[str, Any] = {
             "version": "v2",
             "context": {
@@ -624,6 +649,7 @@ class ModelAgent:
                 "tool_names": list(tool_names) if tool_names is not None else None,
                 "hitl_tools": list(hitl_tools) if hitl_tools is not None else None,
                 CODE_MODEL_CONTEXT_KEY: code_model,
+                ORCHESTRATOR_MODEL_CONTEXT_KEY: orchestrator_model,
                 CODE_SESSION_CONTEXT_KEY: str(session_id) if session_id is not None else "",
             },
         }

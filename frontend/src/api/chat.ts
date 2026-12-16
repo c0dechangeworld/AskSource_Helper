@@ -51,6 +51,8 @@ export interface ChatToolEndEvent {
   preview: string
   /** 工具的完整调用结果（落库用）；UI 展示 preview，避免把整段原文推过网络 */
   result?: string
+  /** 工具结果状态：done / error（后端按失败说明统一判定，前端直接展示） */
+  status?: string
   /** 工具调用耗时（毫秒）；拿不到开始时刻时为 null */
   duration_ms: number | null
 }

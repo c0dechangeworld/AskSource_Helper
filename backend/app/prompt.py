@@ -121,6 +121,34 @@ def _strip_composed_suffix(prompt: str) -> str:
     return "\n".join(lines).rstrip()
 
 
+# 自定义 agent 提示词（DB 里保存的版本）可能早于工具新增，运行时统一追加这段
+# 数据编排器使用规范；已包含标记的提示词（如 DEFAULT_SYSTEM_PROMPT）不重复追加。
+RUNTIME_GUIDANCE_MARKER = "context 只写已确认的确定口径"
+RUNTIME_TOOL_GUIDANCE = (
+    "调用 data_orchestrator 时：question 写清要回答什么；context 只写已确认的确定口径"
+    "（表名、字段、时间范围、过滤条件、含税与否、用户原话限定），字段名写死、"
+    "不写「A 或 B」待查；只下发用户明确要求的产出，不要擅自加按供应商/仓库等可选拆分；"
+    "记忆或历史中已确认不存在或为 0 的检查项直接写结论，不再让编排器验证。"
+    "拿到结果后向用户解释结论；【待确认】必须先问用户；产物下载链接原样保留，"
+    "不要改写、省略或编造文件名。"
+)
+
+
+def with_runtime_tool_guidance(prompt: str, tool_names: Iterable[str] | None) -> str:
+    """给系统提示词补上 data_orchestrator 使用规范（对 DB 自定义提示词同样生效）。
+
+    只在本轮实际挂载了 data_orchestrator 时追加；空提示词（表示本轮不带系统消息）
+    原样返回；已有标记的提示词幂等跳过，保证前缀稳定。
+    """
+    if not (prompt or "").strip():
+        return prompt
+    if "data_orchestrator" not in set(tool_names or ()):
+        return prompt
+    if RUNTIME_GUIDANCE_MARKER in prompt:
+        return prompt
+    return join_blocks(prompt, xml_block("tool_guidance", RUNTIME_TOOL_GUIDANCE))
+
+
 def build_system_prompt(
     prompt: str,
     *,

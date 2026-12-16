@@ -15,7 +15,7 @@ frontend/src/api/chat.ts（及 stores/chat.ts 的消费分支）。
 | `token`     | text                          | 拼进回答正文（也进后端落库 buffer） | on_chat_model_stream 的 content 增量 |
 | `reasoning` | text                          | 折叠「思考过程」块，不进正文不落库  | chunk.additional_kwargs.reasoning_content |
 | `tool_start`| tool, call_id, input, parent_call_id | 按 call_id 建工具徽标置「执行中」；parent_call_id 非空则缩进为子级 | on_tool_start 的父链 + on_chat_model_end 的 tool_calls |
-| `tool_end`  | tool, call_id, preview, result, duration_ms | 徽标按 call_id 翻「完成」，preview 供展开查看，result 是完整调用结果（落库用），duration_ms 为工具耗时 | on_tool_end |
+| `tool_end`  | tool, call_id, preview, result, status, duration_ms | 徽标按 call_id 翻「完成/失败」，preview 供展开查看，result 是完整调用结果（落库用），status=done/error，duration_ms 为工具耗时 | on_tool_end |
 | `citations` | tool, call_id, items          | 来源卡片按 index 去重累加           | on_tool_end 的 ToolMessage.artifact |
 | `usage`     | segment_id, input_tokens, output_tokens, total_tokens, input_token_details, output_token_details | 本段模型调用的 token 用量，后端汇总落 chat_turn | on_chat_model_end 的 AIMessage.usage_metadata |
 | `interrupt` | interrupt_id, message_id, thread_id, session_id, turn_id, mode, action_requests, expires_at, status | 显示审批卡，挂在 message_id 对应的气泡上 | 由 service 从 aget_state().interrupts 落库后构造 |
@@ -50,6 +50,31 @@ from typing import Any
 # —— 子图用 graph.ainvoke(config={...}) 显式起跑时父 run 链会断，事件只挂在自己的
 # 图和节点上，parent_ids 里没有外层工具 run，中间产物就会漏进回答。
 INTERNAL_RUN_TAG = "internal-subgraph"
+
+# 工具失败统一以说明文本返回（不抛异常），据此把 tool_end.status 标成 error；
+# 后端落库与前端实时时间线共用这一份前缀，避免两处漂移。
+TOOL_ERROR_PREFIXES = (
+    "查询执行失败",
+    "查询超时",
+    "查询被拒绝",
+    "读取表清单失败",
+    "读取表画像失败",
+    "表文档检索失败",
+    "数据分析失败",
+    "数据编排失败",
+    "导出失败",
+    "读取数据失败",
+    "写入文件失败",
+    "读取网页失败",
+    "联网搜索失败",
+    "工具 ",
+)
+
+
+def tool_result_failed(result: str) -> bool:
+    """工具返回文本是否以失败说明开头。"""
+    text = (result or "").lstrip()
+    return any(text.startswith(prefix) for prefix in TOOL_ERROR_PREFIXES)
 
 
 def ev_segment_start(segment_id: int) -> dict[str, Any]:
@@ -101,6 +126,7 @@ def ev_tool_end(
 
     call_id 回指本次调用；duration_ms 是工具调用耗时（毫秒），拿不到开始时刻时为 None。
     result 供 service 按 segment 落库，前端展示仍用 preview，不把整段搜索原文推过网络。
+    status 是 done/error，由完整结果判断（前端不再自行匹配失败前缀）。
     """
     return {
         "type": "tool_end",
@@ -108,6 +134,7 @@ def ev_tool_end(
         "call_id": call_id,
         "preview": preview,
         "result": result,
+        "status": "error" if tool_result_failed(result or preview) else "done",
         "duration_ms": duration_ms,
     }
 

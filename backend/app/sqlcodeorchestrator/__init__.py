@@ -30,6 +30,7 @@ from .nodes import (
 from .state import (
     MAX_ERROR_STREAK,
     MAX_REPLANS,
+    MAX_SQL_TOOL_CALLS,
     MAX_SQL_TURNS,
     MAX_STEP_ATTEMPTS,
     MAX_STEPS,
@@ -55,6 +56,7 @@ __all__ = [
     "logging_enabled",
     "MAX_ERROR_STREAK",
     "MAX_REPLANS",
+    "MAX_SQL_TOOL_CALLS",
     "MAX_SQL_TURNS",
     "MAX_STEP_ATTEMPTS",
     "MAX_STEPS",

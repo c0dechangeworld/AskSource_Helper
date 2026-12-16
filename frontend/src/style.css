@@ -162,3 +162,54 @@ body {
   scrollbar-width: thin;
   scrollbar-color: var(--scroll-thumb) transparent;
 }
+
+
+/* SQL 代码块语法着色：两套主题各给一组对比度足够的颜色 */
+.sql-kw { color: #1d4ed8; font-weight: 500; }
+.sql-fn { color: #7c3aed; }
+.sql-str { color: #047857; }
+.sql-num { color: #b45309; }
+.sql-comment { color: #a8a29e; font-style: italic; }
+.sql-op { color: #57534e; }
+:root[data-theme='dark'] .sql-kw { color: #93c5fd; }
+:root[data-theme='dark'] .sql-fn { color: #c4b5fd; }
+:root[data-theme='dark'] .sql-str { color: #6ee7b7; }
+:root[data-theme='dark'] .sql-num { color: #fcd34d; }
+:root[data-theme='dark'] .sql-comment { color: #78716c; }
+:root[data-theme='dark'] .sql-op { color: #d6d3d1; }
+
+
+/* JSON 代码块语法着色（与 SQL 代码块同一套主题色） */
+.json-key { color: #1d4ed8; }
+.json-str { color: #047857; }
+.json-num { color: #b45309; }
+.json-bool { color: #7c3aed; font-weight: 500; }
+.json-op { color: #57534e; }
+:root[data-theme='dark'] .json-key { color: #93c5fd; }
+:root[data-theme='dark'] .json-str { color: #6ee7b7; }
+:root[data-theme='dark'] .json-num { color: #fcd34d; }
+:root[data-theme='dark'] .json-bool { color: #c4b5fd; }
+:root[data-theme='dark'] .json-op { color: #d6d3d1; }
+
+
+/* 工具执行失败卡片：浅/深两套主题 */
+.tool-error-card { border-color: #fecaca; background: #fff5f5; }
+.tool-error-head { border-color: #fecaca; background: #fee2e2; color: #b91c1c; }
+.tool-error-body { color: #991b1b; }
+:root[data-theme='dark'] .tool-error-card { border-color: #7f1d1d; background: #1f1414; }
+:root[data-theme='dark'] .tool-error-head { border-color: #7f1d1d; background: #2a1515; color: #fca5a5; }
+:root[data-theme='dark'] .tool-error-body { color: #fecaca; }
+
+
+/* 时间线条目展开后：标题条吸附在滚动容器顶部，方便随时点击折叠 */
+.timeline-sticky-header {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background: var(--c-white);
+  box-shadow: 0 1px 0 0 var(--c-stone-200);
+}
+/* 有条目展开时给时间线面板更高一点的可视区，减少在窄滚动区里翻找 */
+.timeline-scroll-open {
+  max-height: min(60vh, 36rem);
+}

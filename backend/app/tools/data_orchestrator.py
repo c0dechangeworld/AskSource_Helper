@@ -21,7 +21,7 @@ from langgraph.prebuilt import ToolRuntime
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.sqlcodeorchestrator.code import CODE_MODEL_CONTEXT_KEY, CODE_SESSION_CONTEXT_KEY
-from app.graph.runtime_context import ChatRuntimeContext
+from app.graph.runtime_context import ChatRuntimeContext, ORCHESTRATOR_MODEL_CONTEXT_KEY
 from app.graph.tools import ToolCategory, register_tool
 from app.sqlcodeorchestrator import build_deps, render_result, run_orchestrator
 from app.sqlcodeorchestrator.sql.tools import target_database_available
@@ -41,6 +41,8 @@ class DataOrchestratorArgs(BaseModel):
         default="",
         description="已知口径与线索：涉及的表/字段、时间范围、店铺/商品范围、含税与否、"
         "统计方式、用户原话里的关键限定。编排器看不到本轮对话，只能读到这段文字；"
+        "只写已确认的确定口径：字段名直接写死，不要写「A 或 B」待查；记忆/历史中已确认"
+        "不存在或为 0 的检查项直接写明结论，不要再让编排器验证；"
         "口径不清就先问用户，不要用假设填空",
     )
     deliverable: str = Field(
@@ -73,8 +75,11 @@ class DataOrchestratorTool(BaseTool):
         "选择执行方式——单步聚合/筛选走只读 SQL，跨表多步计算、递推/匹配算法、"
         "生成 Excel/图表走代码沙箱；只有缺数据、逻辑反转或报错超限时才重新规划。"
         "返回结论、步骤明细、产物与待确认问题。"
-        "调用要点：question 写清要回答什么；context 写全口径（表名、字段、时间范围、"
-        "过滤条件、含税与否、用户原话限定），编排器看不到本轮对话，漏写的口径只能被猜。"
+        "调用要点：question 写清要回答什么；context 写全已确认的确定口径（表名、字段、"
+        "时间范围、过滤条件、含税与否、用户原话限定），字段名直接写死、不要写「A 或 B」；"
+        "只下发用户明确要求的产出，不要擅自加按供应商/仓库等可选拆分；"
+        "记忆里已确认不存在或为 0 的检查项直接写结论，不再让编排器验证。"
+        "编排器看不到本轮对话，漏写的口径只能被猜。"
         "一句话能直接答的闲聊/常识问题不要调用本工具。"
         "拿到结果后向用户解释结论；结果里的【待确认】必须先问用户，不要替用户做业务假设；"
         "产物下载链接必须原样写进回答，不要改写、省略或编造文件名。"
@@ -102,7 +107,9 @@ class DataOrchestratorTool(BaseTool):
         session_id = None
         raw_context = getattr(runtime, "context", None)
         if isinstance(raw_context, Mapping):
-            model = raw_context.get(CODE_MODEL_CONTEXT_KEY)
+            model = raw_context.get(ORCHESTRATOR_MODEL_CONTEXT_KEY) or raw_context.get(
+                CODE_MODEL_CONTEXT_KEY
+            )
             raw_session = raw_context.get(CODE_SESSION_CONTEXT_KEY)
             session_id = str(raw_session) if raw_session not in (None, "") else None
             config = getattr(runtime, "config", None)
