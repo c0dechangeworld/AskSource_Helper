@@ -1489,8 +1489,9 @@ onBeforeUnmount(() => {
     <!-- 输入框：会话中贴底；新对话时位于两间隔之间 -->
     <div class="shrink-0 px-6" :class="hasConversation ? 'pb-7' : stageView === 'home' ? 'pb-5' : ''">
       <div class="mx-auto max-w-[860px]">
+        <!-- 不能用 overflow-hidden：模型下拉从工具栏向上弹出，会被圆角容器裁掉顶部项 -->
         <div
-          class="rounded-3xl border border-stone-200 bg-white shadow-[0_6px_24px_rgba(0,0,0,0.06)] overflow-hidden"
+          class="rounded-3xl border border-stone-200 bg-white shadow-[0_6px_24px_rgba(0,0,0,0.06)]"
         >
           <!-- 上行：文本输入 -->
           <textarea

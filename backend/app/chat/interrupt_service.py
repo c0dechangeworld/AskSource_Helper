@@ -154,7 +154,7 @@ async def claim(
         )
     )
     await db.commit()
-    if (result.rowcount or 0) == 0:
+    if (result.rowcount or 0) == 0:  # pyright: ignore[reportAttributeAccessIssue]
         return None
     await db.refresh(row)
     return row
@@ -247,7 +247,7 @@ async def list_pending(db: AsyncSession, session_id: int) -> list[InterruptOut]:
                 interrupt_id=row.interrupt_id,
                 thread_id=row.thread_id,
                 session_id=row.session_id,
-                message_id=int(row.assistant_message_id),
+                message_id=int(row.assistant_message_id),  # pyright: ignore[reportArgumentType]
                 turn_id=row.turn_id,
                 mode=row.mode,
                 action_requests=actions,

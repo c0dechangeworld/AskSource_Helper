@@ -59,6 +59,7 @@ from datetime import datetime
 from typing import Any
 
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Command
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -375,7 +376,7 @@ class ModelAgent:
         # 由 initialize() 填充：快速态模型、深度态模型（不支持时为 None）、编译好的图
         self.chat_model: Any = None
         self.thinking_model: Any = None
-        self.agent: Any = None
+        self.agent: CompiledStateGraph[Any, ChatRuntimeContext, Any, Any] | None = None
 
         self.initialize()
 
@@ -409,7 +410,7 @@ class ModelAgent:
         self.agent = self._build_agent()
         return self
 
-    def _build_agent(self) -> Any:
+    def _build_agent(self) -> CompiledStateGraph[Any, ChatRuntimeContext, Any, Any]:
         """编译并返回 ReAct 图；仅类内部调用（initialize）。
 
         这里刻意不传 create_agent 的 system_prompt：提示词属于「这一轮怎么问」而不是
@@ -670,7 +671,10 @@ class ModelAgent:
                 metadata["langfuse_user_id"] = str(user_id)
             config["metadata"] = metadata
         astream_kwargs["config"] = config
-        async for ev in self.agent.astream_events(graph_input, **astream_kwargs):
+        agent = self.agent
+        if agent is None:
+            raise RuntimeError("ModelAgent 未初始化")
+        async for ev in agent.astream_events(graph_input, **astream_kwargs):
             kind = ev["event"]
 
             if kind == "on_tool_start":
@@ -795,7 +799,10 @@ class ModelAgent:
         if getattr(self, "checkpointer", None) is None or not thread_id:
             return []
         cfg = {"configurable": {"thread_id": thread_id}}
-        snap = await self.agent.aget_state(cfg)
+        agent = self.agent
+        if agent is None:
+            return []
+        snap = await agent.aget_state(cfg)
         if not snap.interrupts:
             return []
         messages = snap.values.get("messages", []) if snap.values else []
